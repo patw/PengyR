@@ -39,6 +39,15 @@ pub struct Config {
     #[serde(default = "default_tool_confirmation")]
     pub tool_confirmation: String,
 
+    /// "off" | "tools" | "tools+user" — render a `[YYYY-MM-DD HH:MM:SS] `
+    /// stamp from each message's stored `ts` into the provider view so the
+    /// model can reason about elapsed time between its own actions. Recording
+    /// `ts` is unconditional; this gates rendering only. The stamp is a pure
+    /// function of the stored `ts` (design doc pengy-timestamps.md §2 I2), so
+    /// the rendered history is byte-stable and cache-prefix-safe.
+    #[serde(default = "default_timestamps_in_provider_view")]
+    pub timestamps_in_provider_view: String,
+
     /// Optional reasoning effort. Empty string = provider default / omit.
     #[serde(default)]
     pub reasoning_effort: String,
@@ -166,6 +175,9 @@ fn default_system_message() -> String {
 fn default_tool_confirmation() -> String {
     "none".into()
 }
+fn default_timestamps_in_provider_view() -> String {
+    "tools".into()
+}
 fn default_compact_at_percent() -> u64 { 75 }
 fn default_show_node_in_label() -> bool { true }
 fn default_auto_context_recovery() -> bool { true }
@@ -214,6 +226,7 @@ impl Default for Config {
             model: default_model(),
             system_message: default_system_message(),
             tool_confirmation: default_tool_confirmation(),
+            timestamps_in_provider_view: default_timestamps_in_provider_view(),
             reasoning_effort: String::new(),
             preserve_reasoning: false,
             context_keep_turns: 0,
@@ -317,10 +330,38 @@ pub fn load_config() -> Config {
 
     match fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-            Ok(raw) => {
-                let mut config = Config::default();
-                // Merge saved values over defaults
-                if let Some(obj) = raw.as_object() {
+            Ok(raw) => merge_saved(&raw),
+            Err(_) => {
+                // Corrupt file — backup and start fresh
+                backup_corrupt_file(&path);
+                let config = Config::default();
+                save_config(&config).ok();
+                config
+            }
+        },
+        Err(_) => {
+            // No file yet — write defaults
+            let config = Config::default();
+            save_config(&config).ok();
+            config
+        }
+    }
+}
+
+/// Merge saved JSON over [`Config::default`].
+///
+/// A hand-rolled allowlist: every typed field is read explicitly, and unknown
+/// keys are preserved in [`Config::extra`]. A typed field that is not listed
+/// here is **silently dropped** on load — and then filtered out of `extra`
+/// as "known", so the saved value is lost in both directions. (Found while
+/// wiring `timestamps_in_provider_view`; the same bug was eating
+/// `attachment_context_keep_turns` and the image limits.) **Adding a
+/// `Config` field? Add its read here**, and extend
+/// `merge_saved_reads_every_typed_key` below.
+fn merge_saved(raw: &serde_json::Value) -> Config {
+    let mut config = Config::default();
+    // Merge saved values over defaults
+    if let Some(obj) = raw.as_object() {
                     if let Some(v) = obj.get("base_url") {
                         if let Some(s) = v.as_str() {
                             config.base_url = s.to_string();
@@ -420,24 +461,17 @@ pub fn load_config() -> Config {
                             config.download_max_mb = n;
                         }
                     }
+                    // Found missing by the timestamps work: typed fields no
+                    // read below covered were silently dropped (see
+                    // merge_saved's doc comment). Keep in sync with the struct
+                    // and the regression test.
+                    if let Some(n) = obj.get("attachment_context_keep_turns").and_then(|v| v.as_u64()) { config.attachment_context_keep_turns = n as usize; }
+                    if let Some(n) = obj.get("image_max_dimension").and_then(|v| v.as_u64()) { config.image_max_dimension = n as u32; }
+                    if let Some(n) = obj.get("image_max_mb").and_then(|v| v.as_f64()) { config.image_max_mb = n; }
+                    if let Some(n) = obj.get("image_quality").and_then(|v| v.as_u64()) { config.image_quality = n as u8; }
+                    if let Some(s) = obj.get("timestamps_in_provider_view").and_then(|v| v.as_str()) { config.timestamps_in_provider_view = s.into(); }
                 }
-                config
-            }
-            Err(_) => {
-                // Corrupt file — backup and start fresh
-                backup_corrupt_file(&path);
-                let config = Config::default();
-                save_config(&config).ok();
-                config
-            }
-        },
-        Err(_) => {
-            // No file yet — write defaults
-            let config = Config::default();
-            save_config(&config).ok();
-            config
-        }
-    }
+    config
 }
 
 /// Save configuration to disk atomically.
@@ -738,6 +772,7 @@ mod tests {
             model: "llama3".into(),
             system_message: "You are {username}".into(),
             tool_confirmation: "safe".into(),
+            timestamps_in_provider_view: "tools+user".into(),
             reasoning_effort: "high".into(),
             preserve_reasoning: true,
             context_keep_turns: 5,
@@ -775,6 +810,7 @@ mod tests {
         assert_eq!(c2.api_key, c.api_key);
         assert_eq!(c2.model, c.model);
         assert_eq!(c2.tool_confirmation, c.tool_confirmation);
+        assert_eq!(c2.timestamps_in_provider_view, c.timestamps_in_provider_view);
         assert_eq!(c2.reasoning_effort, c.reasoning_effort);
         assert_eq!(c2.preserve_reasoning, c.preserve_reasoning);
         assert_eq!(c2.context_keep_turns, c.context_keep_turns);
@@ -798,6 +834,7 @@ mod tests {
         assert_eq!(c.model, "custom-model");
         assert_eq!(c.base_url, "http://127.0.0.1:11434/v1");
         assert_eq!(c.tool_confirmation, "none");
+        assert_eq!(c.timestamps_in_provider_view, "tools");
         assert_eq!(c.reasoning_effort, "");
         assert!(!c.preserve_reasoning);
         assert_eq!(c.ui_scale, 100);
@@ -806,6 +843,40 @@ mod tests {
         assert_eq!(c.download_max_mb, 100);
         assert_eq!(c.llm_timeout, 300);
         assert_eq!(c.image_max_dimension, 4096);
+    }
+
+    #[test]
+    fn merge_saved_reads_every_typed_key() {
+        // Regression for the silent-drop bug in load_config's hand-rolled
+        // allowlist: a typed field that no read covers is lost on load, and
+        // filtered out of `extra` as "known", so the saved value vanished in
+        // both directions. Found while wiring timestamps_in_provider_view;
+        // the last four had the same bug before it. Adding a Config field?
+        // Add its read in merge_saved and cover it here.
+        let raw = serde_json::json!({
+            "base_url": "http://example:1234/v1",
+            "timestamps_in_provider_view": "off",
+            "attachment_context_keep_turns": 9,
+            "image_max_dimension": 1024,
+            "image_max_mb": 1.5,
+            "image_quality": 55,
+            "tool_confirmation": "safe",
+            "future_setting": {"keep": "me"},
+        });
+        let c = merge_saved(&raw);
+        assert_eq!(c.base_url, "http://example:1234/v1");
+        assert_eq!(c.timestamps_in_provider_view, "off");
+        assert_eq!(c.attachment_context_keep_turns, 9);
+        assert_eq!(c.image_max_dimension, 1024);
+        assert!((c.image_max_mb - 1.5).abs() < f64::EPSILON);
+        assert_eq!(c.image_quality, 55);
+        assert_eq!(c.tool_confirmation, "safe");
+        // Typed keys must not leak into extra; unknown keys must stay there.
+        assert!(c.extra.contains_key("future_setting"));
+        for k in ["timestamps_in_provider_view", "attachment_context_keep_turns",
+                  "image_max_dimension", "image_max_mb", "image_quality", "base_url"] {
+            assert!(!c.extra.contains_key(k), "{k} is a typed field, must not land in extra");
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! and receives tool confirmations via a separate channel.
 //! This is the heart of the app — all three frontends drive the same logic.
 
-use crate::chat_manager::ChatMessage;
+use crate::chat_manager::{now_ts, ChatMessage};
 use crate::tools;
 use crate::context_recovery::{Recovery, SUMMARY_PROMPT};
 use serde::{Deserialize, Serialize};
@@ -86,12 +86,12 @@ fn suppress_images(messages: &mut [ChatMessage], notice: &str) {
     }
 }
 
-fn provider_messages_with_images(messages: &[ChatMessage], keep_turns: usize, rejected: bool, notice: &str) -> Vec<ChatMessage> {
-    if !rejected { return provider_messages(messages, keep_turns); }
+fn provider_messages_with_images(messages: &[ChatMessage], keep_turns: usize, rejected: bool, notice: &str, timestamps: &str) -> Vec<ChatMessage> {
+    if !rejected { return provider_messages(messages, keep_turns, timestamps); }
     let mut filtered = messages.to_vec();
     suppress_images(&mut filtered, notice);
     // Suppress references before resolution: no derivative image is rehydrated.
-    provider_messages(&filtered, keep_turns)
+    provider_messages(&filtered, keep_turns, timestamps)
 }
 
 fn is_image_input_error(status_code: u16, body: &serde_json::Value, error_text: &str) -> bool {
@@ -563,6 +563,12 @@ pub enum LlmEvent {
         name: String,
         args: serde_json::Value,
         content: String,
+        /// Creation-time stamp for this tool result, `YYYY-MM-DDTHH:MM:SS`
+        /// (empty when absent). Frontends copy it into the persisted message
+        /// so the stored `ts` is exactly the one the provider view renders —
+        /// one clock read per message (design doc §3.3).
+        #[serde(default)]
+        ts: String,
         declined: bool,
     },
     #[serde(rename = "question_request")]
@@ -582,6 +588,9 @@ pub enum LlmEvent {
         tool_call_id: String,
         name: String,
         content: String,
+        /// Creation-time stamp (see [`LlmEvent::ToolResult`]).
+        #[serde(default)]
+        ts: String,
     },
     #[serde(rename = "final_response")]
     FinalResponse {
@@ -889,6 +898,26 @@ impl ToolConfirmation {
     }
 }
 
+/// `[2026-12-06 16:22:05] file body` — a pure function of the stored `ts`
+/// (design doc pengy-timestamps.md §2 I2): identical bytes on every request,
+/// so stamped history enters the cached prefix once and stays there. Never
+/// derive a stamp from "now" at render time.
+fn render_stamp(ts: &str, text: &str) -> String {
+    format!("[{}] {}", ts.replace('T', " "), text)
+}
+
+/// True when *text* already begins with a `[YYYY-MM-DD HH:MM:SS] ` stamp —
+/// the no-double-stamp guard for content that somehow already carries one
+/// (a hand-edited file, or a future edition that stamped differently).
+fn already_stamped(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() >= 22
+        && b[0] == b'[' && b[5] == b'-' && b[8] == b'-' && b[11] == b' '
+        && b[14] == b':' && b[17] == b':' && b[20] == b']' && b[21] == b' '
+        && [1usize, 2, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 18, 19]
+            .iter().all(|&i| b[i].is_ascii_digit())
+}
+
 /// The main chat loop.
 ///
 /// Drives the LLM conversation:
@@ -900,7 +929,7 @@ impl ToolConfirmation {
 /// Convert persisted messages into provider-safe messages. Local attachment
 /// references are always removed; image bytes are resolved only for retained
 /// recent user turns.
-fn provider_messages(messages: &[ChatMessage], keep_turns: usize) -> Vec<ChatMessage> {
+fn provider_messages(messages: &[ChatMessage], keep_turns: usize, timestamps: &str) -> Vec<ChatMessage> {
     let user_indices: Vec<usize> = messages.iter().enumerate()
         .filter_map(|(i, m)| (m.role == "user").then_some(i)).collect();
     let keep_from = if keep_turns == 0 { 0 } else { user_indices.len().saturating_sub(keep_turns) };
@@ -910,7 +939,30 @@ fn provider_messages(messages: &[ChatMessage], keep_turns: usize) -> Vec<ChatMes
         // the one place every request's message list is built, including the
         // context-recovery and image-retry rebuilds below -- rather than at each
         // call site, so a new frontend cannot leak it by forgetting to strip.
-        msg.ts = None;
+        // When rendering is on, the stored `ts` first becomes a
+        // `[YYYY-MM-DD HH:MM:SS] ` prefix on tool (and, for "tools+user",
+        // user) message content: a pure function of stored data, so the bytes
+        // are identical on every request and the cached prefix survives (I2).
+        // Assistant/system are never stamped; a missing `ts` renders
+        // unchanged; already-stamped content is not stamped twice; non-string
+        // content (multimodal user messages) is left alone.
+        if let Some(ts) = msg.ts.take() {
+            if timestamps != "off" {
+                let wants = msg.role == "tool"
+                    || (timestamps == "tools+user" && msg.role == "user");
+                if wants && matches!(msg.content, Some(serde_json::Value::String(_))) {
+                    if let Some(serde_json::Value::String(text)) = msg.content.take() {
+                        msg.content = Some(serde_json::Value::String(
+                            if already_stamped(&text) {
+                                text
+                            } else {
+                                render_stamp(&ts, &text)
+                            },
+                        ));
+                    }
+                }
+            }
+        }
         let refs = std::mem::take(&mut msg.attachments);
         let retained = msg.role == "user" && !refs.is_empty()
             && user_indices.iter().position(|i| *i == index).map(|n| n >= keep_from).unwrap_or(false);
@@ -994,6 +1046,10 @@ pub async fn chat(
     preserve_reasoning: bool,
     llm_timeout: u64,
     attachment_context_keep_turns: usize,
+    // "off" | "tools" | "tools+user" — the `timestamps_in_provider_view`
+    // setting: render `[YYYY-MM-DD HH:MM:SS] ` from stored `ts` onto tool
+    // (and optionally user) messages in the provider view.
+    timestamps_in_provider_view: &str,
     event_tx: mpsc::UnboundedSender<LlmEvent>,
     mut confirm_rx: mpsc::UnboundedReceiver<Confirmation>,
     cancel: Arc<AtomicBool>,
@@ -1062,7 +1118,7 @@ pub async fn chat(
         let raw = serde_json::to_value(&current_messages).unwrap();
         let reduced: Vec<ChatMessage> = serde_json::from_value(serde_json::Value::Array(recovery.apply(raw.as_array().unwrap()))).unwrap();
         image_rejected = image_rejected || crate::image_capabilities::images_rejected(base_url, model);
-        let mut api_messages = provider_messages_with_images(&reduced, attachment_context_keep_turns, image_rejected, &rejection_notice);
+        let mut api_messages = provider_messages_with_images(&reduced, attachment_context_keep_turns, image_rejected, &rejection_notice, timestamps_in_provider_view);
         // Proxy envelopes are opaque state tied to one model and upstream.
         // Keep them in persisted chat history, but don't leak them to a
         // different selected model (including model overrides in a tab).
@@ -1081,7 +1137,7 @@ pub async fn chat(
                             proactive_commits += 1;
                             let _ = event_tx.send(event);
                             let reduced: Vec<ChatMessage> = serde_json::from_value(serde_json::Value::Array(recovery.apply(raw.as_array().unwrap()))).unwrap();
-                            request_messages = provider_messages_with_images(&reduced, attachment_context_keep_turns, image_rejected, &rejection_notice);
+                            request_messages = provider_messages_with_images(&reduced, attachment_context_keep_turns, image_rejected, &rejection_notice, timestamps_in_provider_view);
                             strip_cross_model_proxy_state(&mut request_messages, model);
                             let after = pressure.estimate(crate::context_pressure::input_chars(&serde_json::to_value(&request_messages).unwrap(), &tool_definitions));
                             pressure.compacted(after, threshold);
@@ -1230,7 +1286,7 @@ pub async fn chat(
                                         let _ = event_tx.send(event);
                                         let raw = serde_json::to_value(&current_messages).unwrap();
                                         let reduced: Vec<ChatMessage> = serde_json::from_value(serde_json::Value::Array(recovery.apply(raw.as_array().unwrap()))).unwrap();
-                                        request_messages = provider_messages_with_images(&reduced, attachment_context_keep_turns, image_rejected, &rejection_notice);
+                                        request_messages = provider_messages_with_images(&reduced, attachment_context_keep_turns, image_rejected, &rejection_notice, timestamps_in_provider_view);
                                         strip_cross_model_proxy_state(&mut request_messages, model);
                                         payload["messages"] = serde_json::to_value(&request_messages).unwrap();
                                         continue;
@@ -1550,6 +1606,9 @@ pub async fn chat(
                         let args = match tools::validate_question_arguments(&args) {
                             Ok(v) => v,
                             Err(err) => {
+                                // Stamp at creation; the event carries the same ts
+                                // so frontends persist exactly what the model saw.
+                                let ts = now_ts();
                                 current_messages.push(ChatMessage {
                                     role: "tool".into(),
                                     content: Some(serde_json::Value::String(err.clone())),
@@ -1559,13 +1618,14 @@ pub async fn chat(
                                     reasoning_content: None,
                                     reasoning: None,
                                     reasoning_details: None,
-                                    ts: None,
+                                    ts: Some(ts.clone()),
                                 });
                                 let _ = event_tx.send(LlmEvent::ToolResult {
                                     tool_call_id: tc_id.clone(),
                                     name: name.clone(),
                                     args: args.clone(),
                                     content: err,
+                                    ts,
                                     declined: false,
                                 });
                                 continue;
@@ -1584,6 +1644,7 @@ pub async fn chat(
                             Some(conf) if conf.confirmed => {
                                 let answers = conf.answers.unwrap_or_default();
                                 let result_text = format_question_answers(&questions, &answers);
+                                let ts = now_ts();
                                 current_messages.push(ChatMessage {
                                     role: "tool".into(),
                                     content: Some(serde_json::Value::String(result_text.clone())),
@@ -1593,12 +1654,13 @@ pub async fn chat(
                                     reasoning_content: None,
                                     reasoning: None,
                                     reasoning_details: None,
-                                    ts: None,
+                                    ts: Some(ts.clone()),
                                 });
                                 let _ = event_tx.send(LlmEvent::QuestionResult {
                                     tool_call_id: tc_id.clone(),
                                     name: name.clone(),
                                     content: result_text,
+                                    ts,
                                 });
                             }
                             other => {
@@ -1607,6 +1669,7 @@ pub async fn chat(
                                 } else {
                                     "User cancelled the question.".to_string()
                                 };
+                                let ts = now_ts();
                                 current_messages.push(ChatMessage {
                                     role: "tool".into(),
                                     content: Some(serde_json::Value::String(declined_msg.clone())),
@@ -1616,13 +1679,14 @@ pub async fn chat(
                                     reasoning_content: None,
                                     reasoning: None,
                                     reasoning_details: None,
-                                    ts: None,
+                                    ts: Some(ts.clone()),
                                 });
                                 let _ = event_tx.send(LlmEvent::ToolResult {
                                     tool_call_id: tc_id.clone(),
                                     name: name.clone(),
                                     args: args.clone(),
                                     content: declined_msg,
+                                    ts,
                                     declined: true,
                                 });
                             }
@@ -1647,6 +1711,7 @@ pub async fn chat(
 
                         let result = tools::execute_tool(&name, &args, &tool_ctx).await;
 
+                        let ts = now_ts();
                         current_messages.push(ChatMessage {
                             role: "tool".into(),
                             content: Some(serde_json::Value::String(result.clone())),
@@ -1656,7 +1721,7 @@ pub async fn chat(
                             reasoning_content: None,
                             reasoning: None,
                             reasoning_details: None,
-                            ts: None,
+                            ts: Some(ts.clone()),
                         });
 
                         let _ = event_tx.send(LlmEvent::ToolResult {
@@ -1664,6 +1729,7 @@ pub async fn chat(
                             name: name.clone(),
                             args: args.clone(),
                             content: result,
+                            ts,
                             declined: false,
                         });
                     } else {
@@ -1684,6 +1750,7 @@ pub async fn chat(
 
                                 let result = tools::execute_tool(&name, &args, &tool_ctx).await;
 
+                                let ts = now_ts();
                                 current_messages.push(ChatMessage {
                                     role: "tool".into(),
                                     content: Some(serde_json::Value::String(result.clone())),
@@ -1693,7 +1760,7 @@ pub async fn chat(
                                     reasoning_content: None,
                                     reasoning: None,
                                     reasoning_details: None,
-                                    ts: None,
+                                    ts: Some(ts.clone()),
                                 });
 
                                 let _ = event_tx.send(LlmEvent::ToolResult {
@@ -1701,6 +1768,7 @@ pub async fn chat(
                                     name: name.clone(),
                                     args: args.clone(),
                                     content: result,
+                                    ts,
                                     declined: false,
                                 });
                             }
@@ -1713,6 +1781,7 @@ pub async fn chat(
                                 } else {
                                     "Tool execution was declined by user.".to_string()
                                 };
+                                let ts = now_ts();
                                 current_messages.push(ChatMessage {
                                     role: "tool".into(),
                                     content: Some(serde_json::Value::String(declined_msg.clone())),
@@ -1722,7 +1791,7 @@ pub async fn chat(
                                     reasoning_content: None,
                                     reasoning: None,
                                     reasoning_details: None,
-                                    ts: None,
+                                    ts: Some(ts.clone()),
                                 });
 
                                 let _ = event_tx.send(LlmEvent::ToolResult {
@@ -1730,6 +1799,7 @@ pub async fn chat(
                                     name: name.clone(),
                                     args: args.clone(),
                                     content: declined_msg,
+                                    ts,
                                     declined: true,
                                 });
                             }
@@ -2204,16 +2274,18 @@ mod tests {
             name: "run_bash".into(),
             args: serde_json::json!({"command": "ls"}),
             content: "file.txt\n".into(),
+            ts: "2026-12-01T09:30:00".into(),
             declined: false,
         };
         let json = serde_json::to_string(&event).unwrap();
         let parsed: LlmEvent = serde_json::from_str(&json).unwrap();
         match parsed {
             LlmEvent::ToolResult {
-                declined, content, ..
+                declined, content, ts, ..
             } => {
                 assert!(!declined);
                 assert_eq!(content, "file.txt\n");
+                assert_eq!(ts, "2026-12-01T09:30:00");
             }
             _ => panic!("wrong variant"),
         }
@@ -2304,7 +2376,7 @@ mod tests {
     #[test]
     fn provider_messages_strip_attachment_metadata_from_old_turns() {
         let messages = vec![attached_user("old", "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), attached_user("new", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")];
-        let provider = provider_messages(&messages, 1);
+        let provider = provider_messages(&messages, 1, "off");
         assert!(provider.iter().all(|message| message.attachments.is_empty()));
         assert_eq!(provider[0].content.as_ref().unwrap(), "old");
         // The newest retained image is unavailable in this fixture, but its
@@ -2322,10 +2394,10 @@ mod tests {
         let mut assistant = ChatMessage::new("assistant", Some(serde_json::json!("Hi")));
         assistant.reasoning_details = Some(opaque.clone());
         let history = vec![assistant];
-        let mut same_model = provider_messages(&history, 0);
+        let mut same_model = provider_messages(&history, 0, "off");
         strip_cross_model_proxy_state(&mut same_model, "astra");
         assert_eq!(same_model[0].reasoning_details, Some(opaque));
-        let mut changed_model = provider_messages(&history, 0);
+        let mut changed_model = provider_messages(&history, 0, "off");
         strip_cross_model_proxy_state(&mut changed_model, "different");
         assert!(changed_model[0].reasoning_details.is_none());
         assert!(history[0].reasoning_details.is_some(), "stored history must remain intact");
@@ -2380,22 +2452,22 @@ mod tests {
     #[test]
     fn provider_messages_zero_keeps_all_turns_but_strips_metadata() {
         let messages = vec![attached_user("one", "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), attached_user("two", "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")];
-        let provider = provider_messages(&messages, 0);
+        let provider = provider_messages(&messages, 0, "off");
         assert_eq!(provider.len(), 2);
         assert!(provider.iter().all(|message| message.attachments.is_empty()));
     }
 
     #[test]
     fn provider_messages_drops_local_timestamps() {
-        // `ts` is display metadata the transcript draws; a provider must never
-        // see it. Asserted on the serialised payload as well as the struct,
+        // With rendering off, `ts` is stripped silently -- the historical
+        // behaviour. Asserted on the serialised payload as well as the struct,
         // because the payload is what actually goes over the wire.
         let mut user = ChatMessage::new("user", Some(serde_json::json!("hello")));
         user.ts = Some("2026-12-01T09:30:00".into());
         let mut assistant = ChatMessage::new("assistant", Some(serde_json::json!("hi")));
         assistant.ts = Some("2026-12-01T09:30:04".into());
 
-        let provider = provider_messages(&[user, assistant], 0);
+        let provider = provider_messages(&[user, assistant], 0, "off");
         assert!(provider.iter().all(|m| m.ts.is_none()), "ts must be cleared");
         let payload = serde_json::to_string(&provider).unwrap();
         assert!(!payload.contains("2026-12-01T09:30"),
@@ -2407,13 +2479,91 @@ mod tests {
     }
 
     #[test]
+    fn provider_messages_renders_tool_stamps_when_on() {
+        // Design doc §3: the stored `ts` becomes a `[YYYY-MM-DD HH:MM:SS] `
+        // prefix on tool messages ("tools") and on user messages too
+        // ("tools+user"); "off" is the historical silent strip.
+        let mut tool = ChatMessage::tool("tc1", "file body here");
+        tool.ts = Some("2026-12-01T09:30:00".into());
+        let mut user = ChatMessage::new("user", Some(serde_json::json!("hi")));
+        user.ts = Some("2026-12-01T09:30:00".into());
+
+        let provider = provider_messages(&[user.clone(), tool.clone()], 0, "tools");
+        assert_eq!(provider[1].content,
+                   Some(serde_json::json!("[2026-12-01 09:30:00] file body here")));
+        assert_eq!(provider[0].content, Some(serde_json::json!("hi")));
+        assert!(provider.iter().all(|m| m.ts.is_none()), "the ts key never travels");
+
+        let provider = provider_messages(&[user, tool], 0, "tools+user");
+        assert_eq!(provider[0].content,
+                   Some(serde_json::json!("[2026-12-01 09:30:00] hi")));
+        assert_eq!(provider[1].content,
+                   Some(serde_json::json!("[2026-12-01 09:30:00] file body here")));
+    }
+
+    #[test]
+    fn provider_messages_never_stamps_assistant_or_system() {
+        // I1: the system message is the prefix; assistant text is the model's
+        // own output. Neither is ever stamped, whatever the flag says.
+        let mut system = ChatMessage::new("system", Some(serde_json::json!("you are pengy")));
+        system.ts = Some("2026-12-01T09:30:00".into());
+        let mut assistant = ChatMessage::new("assistant", Some(serde_json::json!("let me look")));
+        assistant.ts = Some("2026-12-01T09:30:00".into());
+        let provider = provider_messages(&[system, assistant], 0, "tools+user");
+        assert_eq!(provider[0].content, Some(serde_json::json!("you are pengy")));
+        assert_eq!(provider[1].content, Some(serde_json::json!("let me look")));
+    }
+
+    #[test]
+    fn provider_messages_double_stamp_guard() {
+        // Content that already carries a stamp is not stamped twice.
+        let mut tool = ChatMessage::tool("tc1", "[2026-12-01 09:30:00] file body here");
+        tool.ts = Some("2026-12-01T09:30:00".into());
+        let provider = provider_messages(&[tool], 0, "tools");
+        assert_eq!(provider[0].content,
+                   Some(serde_json::json!("[2026-12-01 09:30:00] file body here")));
+    }
+
+    #[test]
+    fn provider_messages_missing_ts_renders_unchanged() {
+        // Older chats upgrade silently: no ts, no stamp, nothing invented.
+        let tool = ChatMessage::tool("tc1", "older chat, no ts");
+        let provider = provider_messages(&[tool], 0, "tools+user");
+        assert_eq!(provider[0].content, Some(serde_json::json!("older chat, no ts")));
+    }
+
+    #[test]
+    fn provider_messages_is_byte_stable() {
+        // The cache invariant (design doc §2 I2 / §6): the view is a pure
+        // function of stored data, so two builds are identical JSON and the
+        // stamped prefix stays cached. A stamp derived from "now" would fail.
+        let mut tool = ChatMessage::tool("tc1", "file body here");
+        tool.ts = Some("2026-12-01T09:30:00".into());
+        let a = serde_json::to_string(&provider_messages(&[tool.clone()], 0, "tools")).unwrap();
+        let b = serde_json::to_string(&provider_messages(&[tool], 0, "tools")).unwrap();
+        assert_eq!(a, b);
+        assert!(a.contains("[2026-12-01 09:30:00] file body here"));
+    }
+
+    #[test]
+    fn provider_messages_non_string_content_untouched() {
+        // A multimodal user message is not stringified and not crashed on.
+        let mut user = ChatMessage::new("user", Some(serde_json::json!([
+            {"type": "text", "text": "look"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}}])));
+        user.ts = Some("2026-12-01T09:30:00".into());
+        let provider = provider_messages(&[user], 0, "tools+user");
+        assert!(matches!(provider[0].content, Some(serde_json::Value::Array(_))));
+    }
+
+    #[test]
     fn provider_messages_with_images_also_drops_timestamps() {
         // The image path goes through provider_messages_with_images, which calls
         // provider_messages for the rejected case; both branches must strip.
         let mut user = ChatMessage::new("user", Some(serde_json::json!("look")));
         user.ts = Some("2026-12-01T09:30:00".into());
         for rejected in [false, true] {
-            let provider = provider_messages_with_images(&[user.clone()], 0, rejected, "notice");
+            let provider = provider_messages_with_images(&[user.clone()], 0, rejected, "notice", "off");
             assert!(provider.iter().all(|m| m.ts.is_none()), "rejected={rejected}");
         }
     }
@@ -2640,6 +2790,7 @@ mod loop_tests {
                 preserve_reasoning,
                 300,
                 4,
+                "off",
                 event_tx,
                 confirm_rx,
                 cancel,
@@ -3880,7 +4031,7 @@ mod loop_tests {
     fn seed_pressure(base: &str, model: &str, messages: &[ChatMessage], options: &crate::context_recovery::Options, tokens: u64) {
         let raw=serde_json::to_value(messages).unwrap();
         let recovery=Recovery::new(raw.as_array().unwrap(),base,model,options.clone());
-        let provider=provider_messages_with_images(messages,4,false,CACHED_IMAGE_NOTICE);
+        let provider=provider_messages_with_images(messages,4,false,CACHED_IMAGE_NOTICE,"off");
         let chars=crate::context_pressure::input_chars(&serde_json::to_value(provider).unwrap(),&tools::tool_definitions_json()).unwrap();
         let key=serde_json::to_string(&[base,model,&options.chat_id]).unwrap();
         let mut p=crate::context_pressure::Pressure::load(&key,raw.as_array().unwrap(),&recovery.view_identity(),options.context_window);
@@ -4031,7 +4182,7 @@ mod loop_tests {
         assert!(!events.iter().any(|e|matches!(e,LlmEvent::ContextCompacted{..})));
         let req=req.lock().unwrap();assert_eq!(req.len(),2);
         assert!(req[0].get("tools").is_none());
-        assert_eq!(req[1]["messages"],serde_json::to_value(provider_messages_with_images(&messages,4,false,CACHED_IMAGE_NOTICE)).unwrap());
+        assert_eq!(req[1]["messages"],serde_json::to_value(provider_messages_with_images(&messages,4,false,CACHED_IMAGE_NOTICE,"off")).unwrap());
     }
     #[tokio::test(flavor="multi_thread")]
     async fn proactive_one_step_preserves_reactive_400_path() {
@@ -4206,6 +4357,58 @@ mod loop_tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turn_records_ts_and_provider_sees_stamps() {
+        // Design doc §6 end-to-end: a real turn stamps the tool message at
+        // creation, the event carries that same ts, and the next request
+        // renders the stamp from it -- persisted stamp == what the model saw.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "file body here").unwrap();
+        let args = serde_json::json!({"path": file.to_str().unwrap()});
+
+        let (base, requests) = stub_server(vec![
+            completion("", serde_json::json!([tool_call("tc1", "read_file", &args)]), (100, 20)),
+            completion("done", serde_json::Value::Null, (200, 30)),
+        ]);
+
+        let (event_tx, mut rx) = mpsc::unbounded_channel();
+        let (_confirm_tx, confirm_rx) = mpsc::unbounded_channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = Arc::new(tools::ToolContext::new());
+        let base2 = base.clone();
+        let handle = tokio::spawn(async move {
+            chat(&base2, "test-key", "stub-model", vec![user_msg("read it")],
+                 ToolConfirmation::All, "", false, 300, 4, "tools",
+                 event_tx, confirm_rx, cancel, ctx).await;
+        });
+
+        let (result_content, result_ts) = loop {
+            match rx.recv().await.unwrap() {
+                LlmEvent::ToolResult { content, ts, .. } => {
+                    assert!(content.contains("file body here"), "{content}");
+                    break (content, ts);
+                }
+                LlmEvent::FinalResponse { .. } => panic!("final before tool result"),
+                _ => {}
+            }
+        };
+        while let Some(ev) = rx.recv().await {
+            if matches!(ev, LlmEvent::FinalResponse { .. }) { break; }
+        }
+        handle.await.unwrap();
+
+        assert_eq!(result_ts.len(), 19, "{result_ts}");
+        assert_eq!(&result_ts[4..5], "-");
+
+        let reqs = requests.lock().unwrap();
+        let msgs = reqs[1]["messages"].as_array().unwrap();
+        let tool_msg = msgs.iter().rev().find(|m| m["role"] == "tool").unwrap();
+        assert!(tool_msg.get("ts").is_none(), "the ts key must not travel");
+        assert_eq!(tool_msg["content"],
+                   format!("[{}] {}", result_ts.replace('T', " "), result_content));
     }
 
 }

@@ -887,6 +887,7 @@ impl WebWorker {
             let re = config.reasoning_effort.clone();
             let pr = config.preserve_reasoning;
             let lt = config.llm_timeout;
+            let ts_mode = config.timestamps_in_provider_view.clone();
             let cancel2 = cancel.clone();
             let ctx_for_task = tool_ctx.clone();
             *ctx_for_task.recovery.lock().unwrap() = pengy_core::context_recovery::Options::configured(&config, &chat.id);
@@ -902,6 +903,7 @@ impl WebWorker {
                     pr,
                     lt,
                     config::load_config().attachment_context_keep_turns,
+                    &ts_mode,
                     event_tx,
                     confirm_rx,
                     cancel2,
@@ -1033,6 +1035,7 @@ impl WebWorker {
                         name,
                         content,
                         declined,
+                        ts,
                         ..
                     }) => {
                         let display = if content.len() > 3000 {
@@ -1052,7 +1055,7 @@ impl WebWorker {
                             reasoning_content: None,
                             reasoning: None,
                             reasoning_details: None,
-                            ts: None,
+                            ts: if ts.is_empty() { None } else { Some(ts) },
                         });
                         save_progress(&mut chat, &save_warned);
                         push_event(SseEvent::ToolResult {
@@ -1100,6 +1103,8 @@ impl WebWorker {
                         tool_call_id,
                         name,
                         content,
+                        ts,
+                        ..
                     }) => {
                         // The generator already has this on its own message
                         // list; persist it too, or the assistant tool_calls
@@ -1113,7 +1118,7 @@ impl WebWorker {
                             reasoning_content: None,
                             reasoning: None,
                             reasoning_details: None,
-                            ts: None,
+                            ts: if ts.is_empty() { None } else { Some(ts) },
                         });
                         save_progress(&mut chat, &save_warned);
                         push_event(SseEvent::QuestionResult {
@@ -1365,7 +1370,7 @@ async fn chat_send(
         reasoning_content: None,
         reasoning: None,
         reasoning_details: None,
-        ts: None,
+        ts: Some(chat_manager::now_ts()),
     });
 
     if chat.title == "New Chat" {

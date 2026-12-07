@@ -8,7 +8,7 @@ async fn turn(base: &str, model: &str, messages: Vec<ChatMessage>) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (_confirm, confirm_rx) = mpsc::unbounded_channel();
     llm_client::chat(base, "k", model, messages, llm_client::ToolConfirmation::All, "", false,
-        5, 4, tx, confirm_rx, Arc::new(AtomicBool::new(false)), Arc::new(tools::ToolContext::new())).await;
+        5, 4, "off", tx, confirm_rx, Arc::new(AtomicBool::new(false)), Arc::new(tools::ToolContext::new())).await;
     let mut final_seen = false;
     while let Some(event) = rx.recv().await {
         match event {

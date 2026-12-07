@@ -60,10 +60,12 @@ pub struct ChatMessage {
     pub reasoning: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_details: Option<serde_json::Value>,
-    /// When this message was created, local time (see `now_ts`). Never sent to
-    /// a provider: `provider_messages()` clears it. `None` for every message
-    /// written before this field existed, and for the tool traffic that the
-    /// transcript does not timestamp.
+    /// When this message was created, local time (see `now_ts`). Never sent
+    /// to a provider as a field: `provider_messages()` clears it, and with
+    /// `timestamps_in_provider_view != "off"` renders it as a
+    /// `[YYYY-MM-DD HH:MM:SS] ` prefix on tool (and optionally user) message
+    /// content instead. `None` for every message written before this field
+    /// existed, and for frontends that have not learned to write it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts: Option<String>,
 }

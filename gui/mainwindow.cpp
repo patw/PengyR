@@ -1302,6 +1302,9 @@ void MainWindow::onWorkerEvent(const QString& eventJson) {
         toolMsg["role"] = "tool";
         toolMsg["tool_call_id"] = event["tool_call_id"];
         toolMsg["content"] = event["content"];
+        // The event carries the creation-time ts; copy it so the persisted
+        // stamp is exactly the one the provider view renders.
+        if (!event["ts"].toString().isEmpty()) toolMsg["ts"] = event["ts"];
         QJsonArray messages = session->chat["messages"].toArray();
         messages.append(toolMsg);
         session->chat["messages"] = messages;

@@ -590,7 +590,7 @@ impl PengyCli {
                 reasoning_content: None,
                 reasoning: None,
                 reasoning_details: None,
-                ts: None,
+                ts: Some(chat_manager::now_ts()),
             });
             chat_manager::save_chat(&chat).ok();
             self.current_chat = Some(chat);
@@ -609,7 +609,7 @@ impl PengyCli {
 
         if text.is_empty() || self.current_chat.is_none() { return; }
         let chat = self.current_chat.as_mut().unwrap();
-        chat.messages.push(ChatMessage { role: "user".into(), content: Some(serde_json::Value::String(text.to_string())), attachments, tool_calls: vec![], tool_call_id: None, reasoning_content: None, reasoning: None, reasoning_details: None, ts: None });
+        chat.messages.push(ChatMessage { role: "user".into(), content: Some(serde_json::Value::String(text.to_string())), attachments, tool_calls: vec![], tool_call_id: None, reasoning_content: None, reasoning: None, reasoning_details: None, ts: Some(chat_manager::now_ts()) });
         if chat.title == "New Chat" { chat.title = truncate(text, 50); }
         self.drive_chat();
     }
@@ -637,6 +637,7 @@ impl PengyCli {
         let re = self.config.reasoning_effort.clone();
         let pr = self.config.preserve_reasoning;
         let lt = self.config.llm_timeout;
+        let ts_mode = self.config.timestamps_in_provider_view.clone();
         let cancel2 = cancel.clone();
         let ctx_for_task = self.tool_ctx.clone();
         *ctx_for_task.recovery.lock().unwrap() = pengy_core::context_recovery::Options::configured(&self.config, if self.no_save { "" } else { &chat.id });
@@ -654,6 +655,7 @@ impl PengyCli {
                 pr,
                 lt,
                 config::load_config().attachment_context_keep_turns,
+                &ts_mode,
                 event_tx,
                 confirm_rx,
                 cancel2,
@@ -890,11 +892,14 @@ impl PengyCli {
                 Some(LlmEvent::QuestionResult {
                     tool_call_id,
                     content,
+                    ts,
                     ..
                 }) => {
                     // The LLM loop already has this on its own message list;
                     // persist it too, or the assistant tool_calls message
-                    // above is left dangling in chat history.
+                    // above is left dangling in chat history. The event carries
+                    // the creation-time ts; copy it so the persisted stamp is
+                    // the one the provider view renders (one clock read).
                     self.current_chat
                         .as_mut()
                         .unwrap()
@@ -908,7 +913,7 @@ impl PengyCli {
                             reasoning_content: None,
                             reasoning: None,
                             reasoning_details: None,
-                            ts: None,
+                            ts: if ts.is_empty() { None } else { Some(ts) },
                         });
                     self.save_progress();
                 }
@@ -916,6 +921,7 @@ impl PengyCli {
                     tool_call_id,
                     content,
                     declined,
+                    ts,
                     ..
                 }) => {
                     expecting_api = true;
@@ -933,7 +939,7 @@ impl PengyCli {
                             reasoning_content: None,
                             reasoning: None,
                             reasoning_details: None,
-                            ts: None,
+                            ts: if ts.is_empty() { None } else { Some(ts) },
                         });
                     self.save_progress();
                     eprint!("{}Thinking...{}", DIM, RESET);

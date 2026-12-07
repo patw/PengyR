@@ -148,7 +148,7 @@ async fn long_single_turn_recovers_without_a_new_user_message() {
     let (event_tx, mut rx) = mpsc::unbounded_channel();
     let (_confirm_tx, confirm_rx) = mpsc::unbounded_channel();
     llm_client::chat(
-        &base, "k", MODEL, messages, llm_client::ToolConfirmation::None, "", false, 30, 4,
+        &base, "k", MODEL, messages, llm_client::ToolConfirmation::None, "", false, 30, 4, "off",
         event_tx, confirm_rx, Arc::new(AtomicBool::new(false)), ctx.clone(),
     )
     .await;

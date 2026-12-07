@@ -516,6 +516,7 @@ pub extern "C" fn pengy_llm_chat_run(
     let cancel = tool_ctx.cancelled.clone();
     let cancel2 = tool_ctx.cancelled.clone();
     let ctx_for_task = tool_ctx.clone();
+    let ts_mode = config::load_config().timestamps_in_provider_view;
     let mut task_handle = Some(rt().spawn(async move {
         llm_client::chat(
             &bu,
@@ -527,6 +528,7 @@ pub extern "C" fn pengy_llm_chat_run(
             preserve_reasoning,
             config::load_config().llm_timeout,
             config::load_config().attachment_context_keep_turns,
+            &ts_mode,
             event_tx,
             confirm_rx,
             cancel2,
