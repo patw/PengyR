@@ -196,6 +196,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         cfg!(windows),
         powershell_label(POWERSHELL.as_deref()),
         windows_is_admin(),
+        PYTHON.is_some(),
     )
 }
 
@@ -508,14 +509,35 @@ fn remote_only_run_bash(mut def: ToolDef) -> ToolDef {
     def
 }
 
-/// Return the tool list the model sees on this platform.
-fn platform_tools(base: Vec<ToolDef>, windows: bool, powershell_label: &str, is_admin: bool) -> Vec<ToolDef> {
-    if !windows {
-        return base;
+/// What the model is told when the machine has no Python. Worse than useless without
+/// it: asked for "a script", a model reaches for Python first, spends a call on a
+/// guaranteed failure and then has nothing to say -- the turn simply ended
+/// (measured 2026-12-06). Conditional, so it costs no tokens where Python exists.
+fn python_missing_note(windows: bool) -> &'static str {
+    if windows {
+        " Do NOT call this: Python 3 is not installed on this machine (no python.exe on PATH and no py launcher). Tell the user to install it (python.org, or `winget install Python.Python.3.13`) and then restart Pengy, or do the job with run_powershell instead."
+    } else {
+        " Do NOT call this: Python 3 is not installed on this machine. Tell the user to install python3 (or set PENGY_PYTHON) and restart Pengy, or do the job with run_bash instead."
     }
+}
+
+/// Return the tool list the model sees on this platform.
+fn platform_tools(
+    base: Vec<ToolDef>,
+    windows: bool,
+    powershell_label: &str,
+    is_admin: bool,
+    python_available: bool,
+) -> Vec<ToolDef> {
     let mut tools = Vec::with_capacity(base.len() + 1);
     for def in base {
-        if def.function.name == "run_bash" {
+        if def.function.name == "run_python" && !python_available {
+            let mut def = def;
+            def.function.description.push_str(python_missing_note(windows));
+            tools.push(def);
+            continue;
+        }
+        if windows && def.function.name == "run_bash" {
             tools.push(run_powershell_definition(powershell_label, is_admin));
             tools.push(remote_only_run_bash(def));
             continue;
@@ -3803,10 +3825,15 @@ async fn run_python(code: String, cwd: Option<String>, ctx: Arc<ToolContext>) ->
         }
     };
 
-    let python = match python_interpreter() {
-        Some(p) => p,
+    let python = match PYTHON.as_ref() {
+        Some(p) => p.clone(),
         None => {
-            return "Error: Python 3 was not found. Install it (python.org, or `winget install Python.Python.3.13`) or set PENGY_PYTHON to an interpreter.".into()
+            return if cfg!(windows) {
+                "Error: Python 3 was not found. Install it (python.org, or `winget install Python.Python.3.13`) and restart Pengy -- a PATH change is not visible to a running process -- or set PENGY_PYTHON to an interpreter."
+            } else {
+                "Error: Python 3 was not found. Install python3 and restart Pengy, or set PENGY_PYTHON to an interpreter."
+            }
+            .into()
         }
     };
     let mut cmd = std::process::Command::new(python);
@@ -3890,12 +3917,12 @@ async fn run_python(code: String, cwd: Option<String>, ctx: Arc<ToolContext>) ->
     }
 }
 
-/// True for the Microsoft Store app-execution alias directory
-/// (%LOCALAPPDATA%\Microsoft\WindowsApps). Its python3.exe is not an
-/// interpreter: it prints "Python was not found; run without arguments to
-/// install from the Microsoft Store" and exits 9009. The directory sits early in
-/// PATH, so a by-name lookup finds the stub even when a real Python is installed
-/// further down (measured 2026-12-06, Windows 11 25H2).
+/// True for the Microsoft Store app-execution-alias directory
+/// (%LOCALAPPDATA%\Microsoft\WindowsApps). Its python3.exe is usually a stub: it
+/// prints "Python was not found; run without arguments to install from the
+/// Microsoft Store" and exits 9009. A *real* Store install keeps its aliases in
+/// the same directory, so the path alone decides nothing -- see
+/// `looks_like_real_python`.
 #[cfg(windows)]
 fn is_store_alias_stub(path: &std::path::Path) -> bool {
     path.to_string_lossy()
@@ -3904,26 +3931,46 @@ fn is_store_alias_stub(path: &std::path::Path) -> bool {
         .contains(r"\microsoft\windowsapps\")
 }
 
-/// PATH lookup that skips the Store alias directory outright; a `which`-style
-/// lookup stops at the first match, and the first match is the stub.
+/// Runs the candidate once. The stub is a 0-byte reparse point that "exists" and
+/// is executable, so only executing it separates the two: the stub exits 9009 and
+/// talks about the Store, a real interpreter exits 0. Skipping WindowsApps
+/// outright would reject a legitimate Store Python as well.
+#[cfg(windows)]
+fn looks_like_real_python(path: &std::path::Path) -> bool {
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_console(&mut cmd);
+    matches!(cmd.status(), Ok(status) if status.success())
+}
+
+/// First match for *name* along PATH, refusing a Store alias that is not an
+/// interpreter. `find_in_path` cannot do this: it stops at the first match, and on
+/// Windows the first match is often the stub.
 #[cfg(windows)]
 fn find_interpreter_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path) {
-        if is_store_alias_stub(&dir) {
+        if dir.as_os_str().is_empty() {
             continue;
         }
         let candidate = dir.join(format!("{name}.exe"));
-        if candidate.is_file() {
-            return Some(candidate);
+        if !candidate.is_file() {
+            continue;
         }
+        if is_store_alias_stub(&candidate) && !looks_like_real_python(&candidate) {
+            continue;
+        }
+        return Some(candidate);
     }
     None
 }
 
-/// Where a real Python 3 lives, or None when there is none. None is not an
-/// error here: the caller reports it plainly instead of spawning a stub.
-fn python_interpreter() -> Option<PathBuf> {
+/// Where a real Python 3 lives, or None. Uncached so it can be tested directly;
+/// the tool path uses `PYTHON`.
+fn resolve_python() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("PENGY_PYTHON") {
         if !path.trim().is_empty() {
             return Some(PathBuf::from(path));
@@ -3954,6 +4001,11 @@ fn python_interpreter() -> Option<PathBuf> {
         Some(PathBuf::from("python3"))
     }
 }
+
+/// Python for run_python, resolved once: the tool definitions need to know whether
+/// Python exists at all, and the tool body needs the path. None means nothing
+/// usable on this machine -- which the description and the error both say.
+static PYTHON: LazyLock<Option<PathBuf>> = LazyLock::new(resolve_python);
 
 async fn directory_tree(path: String, max_depth: usize, show_hidden: bool) -> String {
     let root = expand_home(&path);
@@ -5219,7 +5271,7 @@ mod tests {
         let old = std::env::var("PENGY_PYTHON").ok();
         std::env::set_var("PENGY_PYTHON", "/tmp/pengy-python-test");
         assert_eq!(
-            python_interpreter(),
+            resolve_python(),
             Some(PathBuf::from("/tmp/pengy-python-test"))
         );
         if let Some(v) = old {
@@ -7275,16 +7327,49 @@ mod powershell_tests {
     #[test]
     fn posix_surface_unchanged() {
         let base = serde_json::to_value(base_tool_definitions()).unwrap();
-        let posix = serde_json::to_value(platform_tools(base_tool_definitions(), false, "", false)).unwrap();
+        let posix = serde_json::to_value(platform_tools(base_tool_definitions(), false, "", false, true)).unwrap();
         assert_eq!(base, posix);
         assert!(!base_tool_definitions().iter().any(|d| d.function.name == "run_powershell"));
         assert_eq!(by_name(&base_tool_definitions(), "run_bash").parameters.required, vec!["command"]);
     }
 
     #[test]
+    fn run_python_description_warns_when_python_missing() {
+        // The tool used to be advertised identically everywhere, so a model asked for
+        // "a script" reached for Python on a box without it and the turn died on a
+        // guaranteed failure. The description now carries the warning -- and only when
+        // there is nothing to run.
+        fn desc(tools: Vec<ToolDef>) -> String {
+            tools
+                .into_iter()
+                .find(|d| d.function.name == "run_python")
+                .map(|d| d.function.description)
+                .unwrap()
+        }
+        let missing = desc(platform_tools(
+            base_tool_definitions(),
+            true,
+            "PowerShell 7",
+            false,
+            false,
+        ));
+        let present = desc(platform_tools(
+            base_tool_definitions(),
+            true,
+            "PowerShell 7",
+            false,
+            true,
+        ));
+        assert!(missing.contains("Python 3 is not installed"), "{missing}");
+        assert!(missing.contains("restart"), "{missing}");
+        assert!(missing.contains("run_powershell"), "{missing}");
+        assert!(!present.contains("not installed"), "{present}");
+    }
+
+    #[test]
     fn windows_surface() {
         let base = base_tool_definitions();
-        let win = platform_tools(base_tool_definitions(), true, "PowerShell 7", false);
+        let win = platform_tools(base_tool_definitions(), true, "PowerShell 7", false, true);
         let names: Vec<&str> = win.iter().map(|d| d.function.name.as_str()).collect();
         assert_eq!(names.iter().filter(|n| **n == "run_powershell").count(), 1);
         assert_eq!(names.iter().filter(|n| **n == "run_bash").count(), 1);
