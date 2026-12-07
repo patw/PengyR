@@ -3803,7 +3803,13 @@ async fn run_python(code: String, cwd: Option<String>, ctx: Arc<ToolContext>) ->
         }
     };
 
-    let mut cmd = std::process::Command::new(python_interpreter());
+    let python = match python_interpreter() {
+        Some(p) => p,
+        None => {
+            return "Error: Python 3 was not found. Install it (python.org, or `winget install Python.Python.3.13`) or set PENGY_PYTHON to an interpreter.".into()
+        }
+    };
+    let mut cmd = std::process::Command::new(python);
     hide_console(&mut cmd);
     cmd.arg(&tmp)
         .stdout(Stdio::from(stdout_file))
@@ -3884,10 +3890,43 @@ async fn run_python(code: String, cwd: Option<String>, ctx: Arc<ToolContext>) ->
     }
 }
 
-fn python_interpreter() -> PathBuf {
+/// True for the Microsoft Store app-execution alias directory
+/// (%LOCALAPPDATA%\Microsoft\WindowsApps). Its python3.exe is not an
+/// interpreter: it prints "Python was not found; run without arguments to
+/// install from the Microsoft Store" and exits 9009. The directory sits early in
+/// PATH, so a by-name lookup finds the stub even when a real Python is installed
+/// further down (measured 2026-12-06, Windows 11 25H2).
+#[cfg(windows)]
+fn is_store_alias_stub(path: &std::path::Path) -> bool {
+    path.to_string_lossy()
+        .to_lowercase()
+        .replace('/', "\\")
+        .contains(r"\microsoft\windowsapps\")
+}
+
+/// PATH lookup that skips the Store alias directory outright; a `which`-style
+/// lookup stops at the first match, and the first match is the stub.
+#[cfg(windows)]
+fn find_interpreter_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        if is_store_alias_stub(&dir) {
+            continue;
+        }
+        let candidate = dir.join(format!("{name}.exe"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Where a real Python 3 lives, or None when there is none. None is not an
+/// error here: the caller reports it plainly instead of spawning a stub.
+fn python_interpreter() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("PENGY_PYTHON") {
         if !path.trim().is_empty() {
-            return PathBuf::from(path);
+            return Some(PathBuf::from(path));
         }
     }
     if let Ok(venv) = std::env::var("VIRTUAL_ENV") {
@@ -3897,10 +3936,23 @@ fn python_interpreter() -> PathBuf {
             p.push("Scripts\\python.exe");
             #[cfg(not(windows))]
             p.push("bin/python");
-            return p;
+            return Some(p);
         }
     }
-    PathBuf::from("python3")
+    #[cfg(windows)]
+    {
+        // python.org installs python.exe and the py launcher, never python3.exe.
+        for name in ["py", "python", "python3"] {
+            if let Some(found) = find_interpreter_on_path(name) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        Some(PathBuf::from("python3"))
+    }
 }
 
 async fn directory_tree(path: String, max_depth: usize, show_hidden: bool) -> String {
@@ -5168,7 +5220,7 @@ mod tests {
         std::env::set_var("PENGY_PYTHON", "/tmp/pengy-python-test");
         assert_eq!(
             python_interpreter(),
-            PathBuf::from("/tmp/pengy-python-test")
+            Some(PathBuf::from("/tmp/pengy-python-test"))
         );
         if let Some(v) = old {
             std::env::set_var("PENGY_PYTHON", v);
