@@ -3917,24 +3917,13 @@ async fn run_python(code: String, cwd: Option<String>, ctx: Arc<ToolContext>) ->
     }
 }
 
-/// True for the Microsoft Store app-execution-alias directory
-/// (%LOCALAPPDATA%\Microsoft\WindowsApps). Its python3.exe is usually a stub: it
-/// prints "Python was not found; run without arguments to install from the
-/// Microsoft Store" and exits 9009. A *real* Store install keeps its aliases in
-/// the same directory, so the path alone decides nothing -- see
-/// `looks_like_real_python`.
-#[cfg(windows)]
-fn is_store_alias_stub(path: &std::path::Path) -> bool {
-    path.to_string_lossy()
-        .to_lowercase()
-        .replace('/', "\\")
-        .contains(r"\microsoft\windowsapps\")
-}
-
-/// Runs the candidate once. The stub is a 0-byte reparse point that "exists" and
-/// is executable, so only executing it separates the two: the stub exits 9009 and
-/// talks about the Store, a real interpreter exits 0. Skipping WindowsApps
-/// outright would reject a legitimate Store Python as well.
+/// A candidate counts only if it answers --version with exit 0. Three impostors
+/// make "the file exists and is executable" worthless on Windows, all measured
+/// 2026-12-06 on Windows 11 25H2: the Microsoft Store alias stub (0-byte reparse
+/// point, exits 9009 and talks about the Store -- while a *real* Store install
+/// keeps its aliases in that same directory), and the py launcher surviving an
+/// uninstall with no runtime behind it (exits 112, "No installed Python found!").
+/// Executing is the only test that separates them, and it runs once per process.
 #[cfg(windows)]
 fn looks_like_real_python(path: &std::path::Path) -> bool {
     let mut cmd = std::process::Command::new(path);
@@ -3960,7 +3949,7 @@ fn find_interpreter_on_path(name: &str) -> Option<PathBuf> {
         if !candidate.is_file() {
             continue;
         }
-        if is_store_alias_stub(&candidate) && !looks_like_real_python(&candidate) {
+        if !looks_like_real_python(&candidate) {
             continue;
         }
         return Some(candidate);
