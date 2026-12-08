@@ -79,6 +79,7 @@ const SLASH_COMMANDS: &[&str] = &[
     "/clear",
     "/export",
     "/yolo",
+    "/timestamps",
     "/config",
     "/model",
     "/models",
@@ -109,7 +110,7 @@ const SLASH_COMMANDS: &[&str] = &[
 ];
 
 /// Sub-arguments worth completing once the command is fully typed.
-const SLASH_ARGS: &[(&str, &[&str])] = &[("/yolo", &["all", "safe", "none"]), ("/auto-compact", &["off", "auto", "262144", "1048576"])];
+const SLASH_ARGS: &[(&str, &[&str])] = &[("/yolo", &["all", "safe", "none"]), ("/timestamps", &["off", "tools", "tools+user"]), ("/auto-compact", &["off", "auto", "262144", "1048576"])];
 
 #[derive(Clone)]
 struct PengyHelper;
@@ -1321,6 +1322,7 @@ impl PengyCli {
             "/search" => self.cmd_search(args),
             "/delete" => self.cmd_delete(args),
             "/yolo" => self.cmd_yolo(args),
+            "/timestamps" => self.cmd_timestamps(args),
             "/baseurl" => self.cmd_baseurl(args),
             "/apikey" => self.cmd_apikey(args),
             "/llm-timeout" => self.cmd_llm_timeout(args),
@@ -1404,6 +1406,7 @@ impl PengyCli {
             ("/agent <string>", "Set the user agent string"),
             ("/context-keep <n>", "Set how many recent turns to keep"),
             ("/yolo [all|safe|none]", "Set tool confirmation mode"),
+            ("/timestamps [off|tools|tools+user]", "What the model sees of its own history timing"),
             ("/system [message...]", "Show or set the system message"),
             ("/compact", "Compact context by eliding old tool results"),
             ("/auto-compact [off|auto|tokens] [percent]", "Show/set selected-model proactive compaction; percent is shared"),
@@ -1795,6 +1798,10 @@ impl PengyCli {
             self.confirm_display()
         );
         println!(
+            "  {}Timestamps in requests:{} {}",
+            CYAN, RESET, self.config.timestamps_in_provider_view
+        );
+        println!(
             "  {}Context Keep Turns:{} {}",
             CYAN, RESET, self.config.context_keep_turns
         );
@@ -2176,6 +2183,49 @@ impl PengyCli {
             self.confirm_display(),
             RESET
         );
+    }
+
+    /// What timestamps the model sees on its own history. Stamps are recorded
+    /// unconditionally; this gates *rendering* only, so "off" loses nothing but
+    /// the prefixes themselves.
+    fn cmd_timestamps(&mut self, args: &[&str]) {
+        let modes = ["off", "tools", "tools+user"];
+        let labels = [
+            ("off", "off (no prefixes in the request)"),
+            ("tools", "tool results (default)"),
+            ("tools+user", "tool results and user messages"),
+        ];
+        let raw = args.first().map(|a| a.to_lowercase()).unwrap_or_default();
+        let arg = match raw.as_str() {
+            "none" => "off",
+            "tool" => "tools",
+            "user" | "tool+user" | "all" => "tools+user",
+            other => other,
+        };
+        let mut current = self.config.timestamps_in_provider_view.clone();
+        if !modes.contains(&current.as_str()) {
+            current = "tools".to_string();
+        }
+        let new_mode = if modes.contains(&arg) {
+            arg.to_string()
+        } else if arg.is_empty() {
+            let idx = modes.iter().position(|m| *m == current).unwrap_or(1);
+            modes[(idx + 1) % modes.len()].to_string()
+        } else {
+            println!(
+                "{}Unknown value.{} Use {}/timestamps off|tools|tools+user{} (no argument cycles).",
+                RED, RESET, BOLD, RESET
+            );
+            return;
+        };
+        self.config.timestamps_in_provider_view = new_mode.clone();
+        self.save_config();
+        let label = labels
+            .iter()
+            .find(|(v, _)| *v == new_mode)
+            .map(|(_, l)| *l)
+            .unwrap_or("");
+        println!("{}Timestamps in requests:{} {}{}{}", GREEN, RESET, BOLD, label, RESET);
     }
 
     fn cmd_baseurl(&mut self, args: &[&str]) {

@@ -521,6 +521,34 @@ fn yolo_sets_and_persists_mode() {
     assert!(!out2.is_empty());
 }
 
+#[test]
+fn timestamps_sets_cycles_and_persists() {
+    let h = Harness::new();
+
+    // Explicit value, and an independent process sees it.
+    let out = h.run(&["/timestamps tools+user"]);
+    assert!(out.contains("Timestamps in requests"), "{out}");
+    let out2 = h.run(&["/config"]);
+    assert!(out2.contains("tools+user"), "{out2}");
+
+    // No argument cycles from the stored value.
+    let out3 = h.run(&["/timestamps"]);
+    assert!(out3.contains("off"), "{out3}");
+
+    // An unknown value is refused and the setting is untouched.
+    let out4 = h.run(&["/timestamps sometimes"]);
+    assert!(out4.contains("Unknown value"), "{out4}");
+    let out5 = h.run(&["/config"]);
+    assert!(out5.contains("off"), "{out5}");
+}
+
+#[test]
+fn timestamps_shorthand_aliases() {
+    let h = Harness::new();
+    let out = h.run(&["/timestamps none"]);
+    assert!(out.contains("off"), "{out}");
+}
+
 // ── Context management ───────────────────────────────────────────────
 
 #[test]

@@ -2316,6 +2316,7 @@ struct SettingsForm {
     user_agent: Option<String>,
     api_key: Option<String>,
     tool_confirmation: Option<String>,
+    timestamps_in_provider_view: Option<String>,
     reasoning_effort: Option<String>,
     preserve_reasoning: Option<String>,
     llm_timeout: Option<String>,
@@ -2361,6 +2362,11 @@ async fn settings_post(Form(form): Form<SettingsForm>) -> impl IntoResponse {
     if let Some(v) = &form.tool_confirmation {
         if ["all", "safe", "none"].contains(&v.as_str()) {
             config.tool_confirmation = v.clone();
+        }
+    }
+    if let Some(v) = &form.timestamps_in_provider_view {
+        if ["off", "tools", "tools+user"].contains(&v.as_str()) {
+            config.timestamps_in_provider_view = v.clone();
         }
     }
     if let Some(v) = &form.reasoning_effort {
@@ -4736,6 +4742,16 @@ function submitQuestion(override) {{
         } else {
             ""
         };
+        // Provider-view timestamps: stamps are recorded unconditionally, this gates
+        // rendering only. An unknown stored value highlights the shipped default.
+        let ts_mode = if ["off", "tools", "tools+user"].contains(&config.timestamps_in_provider_view.as_str()) {
+            config.timestamps_in_provider_view.clone()
+        } else {
+            "tools".to_string()
+        };
+        let ts_off_sel = if ts_mode == "off" { " selected" } else { "" };
+        let ts_tools_sel = if ts_mode == "tools" { " selected" } else { "" };
+        let ts_toolsuser_sel = if ts_mode == "tools+user" { " selected" } else { "" };
         let reasoning_default_sel = if config.reasoning_effort.is_empty() {
             " selected"
         } else {
@@ -4816,6 +4832,15 @@ function submitQuestion(override) {{
           <option value="safe"{tc_safe_sel}>Auto-approve read-only tools (Safe)</option>
           <option value="all"{tc_all_sel}>YOLO — approve everything automatically</option>
         </select>
+      </div>
+      <div class="mb-3">
+        <label class="form-label fw-semibold">Timestamps in Requests</label>
+        <select name="timestamps_in_provider_view" class="form-select">
+          <option value="off"{ts_off_sel}>Off — no prefixes in the request</option>
+          <option value="tools"{ts_tools_sel}>Tool results (default)</option>
+          <option value="tools+user"{ts_toolsuser_sel}>Tool results and user messages</option>
+        </select>
+        <div class="form-text">What the model sees of its own history timing. Rendering only — stamps are always recorded</div>
       </div>
       <div class="mb-3">
         <label class="form-label fw-semibold">Theme</label>
