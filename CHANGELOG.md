@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.17.0 — 2026-12-08
 
 - **The model can see when it acted: tool results carry a timestamp into the provider view.** Every tool result is stamped at creation (`ts`, local `YYYY-MM-DDTHH:MM:SS` — the shape the desktop GUI has been writing for user/assistant messages since `0719442`) and `provider_messages()` renders `[YYYY-MM-DD HH:MM:SS] ` from that stored value onto tool messages (and user messages when configured), so the agent can tell "still waiting" from "concluded it hung" without spending a `date` call, and read elapsed time between its own actions. New setting `timestamps_in_provider_view` (`"off"` | `"tools"` | `"tools+user"`, default `"tools"`) gates *rendering only* — recording `ts` is unconditional. The `tool_result`/`question_result` events carry their `ts`, so the CLI, web and GUI persists store exactly what the model saw (one clock read per message); the CLI and web now also stamp user messages at append. The stamp is a pure function of the stored `ts`: byte-stable and cache-prefix-safe (a stamp derived from "now" at render time would zero the prefix cache). Synthetic repair messages are never stamped; assistant/system are never rendered; existing chats without `ts` render unchanged (no backfill). Verified end-to-end against the local model: flag on, it quoted the stamps and computed the elapsed seconds between two tool results; flag off, it reported no prefixes. Tests: 9 new/updated in `src/llm_client.rs` + `src/config.rs`. Design doc: `~/Personal/Research/pengy-timestamps.md` (rev. 2026-12-07).
 
