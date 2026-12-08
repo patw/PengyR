@@ -227,6 +227,31 @@ SettingsDialog::SettingsDialog(QJsonObject config, QWidget* parent)
     m_preserveReasoning->setToolTip("When checked, reasoning_content / reasoning / reasoning_details fields returned by the provider are kept. Leave off if your proxy rejects unknown message fields.");
     llmForm->addRow(labelWithTip("Preserve reasoning:", "When checked, reasoning_content / reasoning / reasoning_details fields returned by the provider are kept."), m_preserveReasoning);
 
+    // Provider-view timestamps: what the model sees of its own history. Stamps
+    // are recorded unconditionally; this gates *rendering* only.
+    m_timestampsView = new QComboBox;
+    m_timestampsView->setObjectName("timestampsView");
+    m_timestampsView->addItem("Off — no prefixes in the request", "off");
+    m_timestampsView->addItem("Tool results (default)", "tools");
+    m_timestampsView->addItem("Tool results and user messages", "tools+user");
+    {
+        const QString ts = config["timestamps_in_provider_view"].toString("tools");
+        for (int i = 0; i < m_timestampsView->count(); ++i) {
+            if (m_timestampsView->itemData(i).toString() == ts) {
+                m_timestampsView->setCurrentIndex(i);
+                break;
+            }
+        }
+        // Unknown value (typo, or a file from a newer version): land on the shipped
+        // default, not on item 0 -- otherwise the next Save writes "off" for a user
+        // who never touched the control. The core treats an unknown mode as "tools".
+        if (m_timestampsView->currentData().toString() != ts) {
+            m_timestampsView->setCurrentIndex(m_timestampsView->findData(QStringLiteral("tools")));
+        }
+    }
+    m_timestampsView->setToolTip("Stamps the model sees on its own history: tool results say when the agent acted, so it can tell 'still waiting' from 'it hung'; user messages add the human's turns too. Stamps are always recorded — this only controls what is rendered into the request.");
+    llmForm->addRow(labelWithTip("Timestamps in requests:", "What the model sees of its own history timing. Rendering only — the stamps are always recorded."), m_timestampsView);
+
     m_llmTimeout = new QSpinBox;
     m_llmTimeout->setRange(1, 3600);
     m_llmTimeout->setSuffix(" sec");
@@ -458,6 +483,7 @@ SettingsDialog::SettingsDialog(QJsonObject config, QWidget* parent)
         m_config["tool_confirmation"] = m_toolConfirm->currentData().toString();
         m_config["reasoning_effort"] = m_reasoningEffort->currentData().toString();
         m_config["preserve_reasoning"] = m_preserveReasoning->isChecked();
+        m_config["timestamps_in_provider_view"] = m_timestampsView->currentData().toString();
         m_config["context_keep_turns"] = m_contextKeep->value();
         m_config["ui_scale"] = m_uiScale->currentData().toInt();
         m_config["theme_mode"] = m_themeMode->currentData().toString();

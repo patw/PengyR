@@ -323,13 +323,32 @@ fn config_path() -> PathBuf {
     p
 }
 
+/// Parse a settings file's text, tolerating a leading UTF-8 BOM.
+///
+/// A BOM is legal in JSON and real tools write one — PowerShell 5.1's
+/// `Set-Content -Encoding utf8` always does. `serde_json` rejects it, and the
+/// old code then treated a perfectly good file as corrupt: renamed to
+/// `settings.corrupt-<n>`, defaults restored, model cleared to the built-in
+/// endpoint. PengyCPP's Qt parser already skips a BOM and the Python edition was
+/// fixed alongside this one, so all three read the same file.
+fn parse_settings(text: &str) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+}
+
 /// Load configuration from disk, merging with defaults.
 /// On first run, writes the defaults so the file exists for hand-editing.
 pub fn load_config() -> Config {
     let path = config_path();
 
     match fs::read_to_string(&path) {
-        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+        // A UTF-8 BOM is legal in a JSON file and real tools write one —
+        // PowerShell 5.1's `Set-Content -Encoding utf8` always does. `serde_json`
+        // rejects it, which used to send a perfectly good settings file down the
+        // corruption path: renamed to `settings.corrupt-<n>`, defaults restored,
+        // model cleared to the built-in endpoint. The Python edition had the same
+        // bug (it opened with `encoding="utf-8"`); PengyCPP's Qt parser already
+        // skipped the BOM. Strip it so all three read the same file.
+        Ok(text) => match parse_settings(&text) {
             Ok(raw) => merge_saved(&raw),
             Err(_) => {
                 // Corrupt file — backup and start fresh
@@ -918,6 +937,23 @@ mod tests {
         let rendered = render_system_message("{osinfo}");
         assert!(rendered.contains(std::env::consts::OS));
         assert!(rendered.contains(std::env::consts::ARCH));
+    }
+
+    #[test]
+    fn bom_prefixed_settings_parse_and_are_not_corrupt() {
+        // Found on the Windows VM 2026-12-08: PowerShell 5.1's
+        // `Set-Content -Encoding utf8` writes a BOM, and the loader quarantined
+        // the user's settings as corrupt and came up on the built-in endpoint.
+        let json = r#"{"base_url":"http://test:1234/v1","timestamps_in_provider_view":"tools+user"}"#;
+        let plain = parse_settings(json).expect("plain JSON must parse");
+        let bommed = parse_settings(&format!("\u{feff}{json}")).expect("BOM-prefixed JSON must parse too");
+        assert_eq!(plain, bommed, "the BOM must not change what the file means");
+        let c = merge_saved(&bommed);
+        assert_eq!(c.base_url, "http://test:1234/v1");
+        assert_eq!(c.timestamps_in_provider_view, "tools+user");
+        // Negative control: genuinely broken JSON must still be an error, so the
+        // corruption path is not silently disabled by this fix.
+        assert!(parse_settings("\u{feff}{not json").is_err());
     }
 
     #[test]
