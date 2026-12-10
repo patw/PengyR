@@ -146,6 +146,11 @@ impl Harness {
         let mut child = Command::new(cli_bin())
             .env("PENGY_CONFIG_DIR", self.config_path())
             .env("HOME", self.home_dir.path())
+            // -i is not decoration: the harness drives the REPL through a PIPE,
+            // and a piped stdin with no argv prompt is a single-shot prompt now
+            // (spec.md, "Invocation"). --interactive is the documented escape
+            // hatch for scripted /command sessions, which is exactly this.
+            .arg("-i")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

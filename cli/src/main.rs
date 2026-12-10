@@ -221,6 +221,152 @@ fn require_value(args: &[String], i: &mut usize, flag: &str) -> String {
     }
 }
 
+// ── Invocation: where the prompt comes from, and which chat it may touch ──
+//
+// spec.md owns the table; this is its implementation, kept pure so the whole
+// contract is unit-testable without a terminal, a pipe or a model.
+
+/// What stdin is on this run.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum StdinKind {
+    /// A terminal: no prompt on stdin, and reading it would block.
+    Terminal,
+    /// A pipe or a redirected file: it carries the prompt.
+    Prompt,
+    /// /dev/null, a closed descriptor, or a service manager handing over
+    /// nothing. Never a prompt, never a REPL -- the cron and systemd case.
+    Nothing,
+}
+
+/// Which entry point the run takes.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Mode {
+    Repl,
+    SingleShot,
+}
+
+/// The decision itself: mode, prompt text, and which conversation the run may
+/// load and save.
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    mode: Mode,
+    prompt: Option<String>,
+    /// The prompt arrived on stdin, which is what makes a run ephemeral.
+    piped: bool,
+    fresh: bool,
+    resume: bool,
+    no_save: bool,
+}
+
+/// Decide the run from the flags and what stdin is. Pure: the caller classifies
+/// stdin and reads the piped prompt, so every row of spec.md's table is a test.
+fn plan_invocation(
+    prompt_args: &[&str],
+    new: bool,
+    cont: bool,
+    interactive: bool,
+    no_save: bool,
+    stdin_kind: StdinKind,
+    piped_prompt: Option<String>,
+) -> Result<Plan, String> {
+    if new && cont {
+        return Err("--new and --continue cannot be combined".to_string());
+    }
+    let mut prompt = if prompt_args.is_empty() {
+        None
+    } else {
+        Some(prompt_args.join(" "))
+    };
+    let mut piped = false;
+    if prompt.is_none() && !interactive {
+        if stdin_kind == StdinKind::Prompt {
+            piped = true;
+            prompt = piped_prompt.filter(|s| !s.is_empty());
+        }
+        if prompt.is_none() && stdin_kind != StdinKind::Terminal {
+            return Err("no prompt given on argv or stdin".to_string());
+        }
+    }
+    // A piped prompt is a harmless one-shot: ephemeral unless the caller named a
+    // state explicitly, because an explicit flag is an instruction and the piped
+    // default is only a default.
+    let no_save = no_save || (piped && !(cont || new));
+    let mode = if interactive || prompt.is_none() {
+        Mode::Repl
+    } else {
+        Mode::SingleShot
+    };
+    Ok(Plan { mode, prompt, piped, fresh: new, resume: cont, no_save })
+}
+
+/// Classify this process's stdin without reading it.
+#[cfg(unix)]
+fn stdin_kind() -> StdinKind {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        return StdinKind::Terminal;
+    }
+    // A character device never carries a prompt: /dev/null and a closed
+    // descriptor both show up here, and reading them returns nothing useful.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(libc::STDIN_FILENO, &mut st) } != 0 {
+        return StdinKind::Nothing;
+    }
+    if st.st_mode & libc::S_IFMT == libc::S_IFCHR {
+        StdinKind::Nothing
+    } else {
+        StdinKind::Prompt
+    }
+}
+
+#[cfg(not(unix))]
+fn stdin_kind() -> StdinKind {
+    use std::io::IsTerminal;
+    // Windows has no /dev/null to stat; NUL reads as an empty pipe, which the
+    // empty-prompt check below turns into the same exit 2.
+    if std::io::stdin().is_terminal() {
+        StdinKind::Terminal
+    } else {
+        StdinKind::Prompt
+    }
+}
+
+/// All of stdin as one single-shot prompt.
+///
+/// One turn for the whole pipe: the REPL reads a line at a time, so a three-line
+/// prompt used to become three API calls, each re-sending everything before it.
+fn read_piped_prompt() -> Result<String, String> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::io::stdin()
+        .read_to_string(&mut text)
+        .map_err(|e| format!("could not read the prompt from stdin: {e}"))?;
+    Ok(text.trim_end_matches('\n').to_string())
+}
+
+/// A chat that lives only in memory: `--no-save`, or a piped prompt.
+fn ephemeral_chat(title: &str) -> Chat {
+    Chat {
+        id: uuid_v4(),
+        title: title.to_string(),
+        messages: vec![],
+        created_at: chrono_now(),
+        model: None,
+        reasoning_effort: None,
+        last_response_tokens_per_second: None,
+        usage: None,
+        title_source: None,
+    }
+}
+
+/// Save *chat* unless this run is ephemeral.
+fn persist_chat(no_save: bool, chat: &Chat) {
+    if no_save {
+        return;
+    }
+    chat_manager::save_chat(chat).ok();
+}
+
 fn main() {    // Durable attachment maintenance is exposed as a read-only report via /attachments.
 
     let args: Vec<String> = std::env::args().collect();
@@ -237,10 +383,16 @@ fn main() {    // Durable attachment maintenance is exposed as a read-only repor
         println!();
         println!("Arguments:");
         println!("  PROMPT...  Optional prompt for single-shot mode.");
-        println!("             If omitted, starts interactive mode.");
+        println!("             If omitted, a prompt is read from stdin when stdin is not a");
+        println!("             terminal; otherwise the interactive REPL starts.");
         println!();
         println!("Options:");
-        println!("  --no-save       Don't persist single-shot chats to history.");
+        println!("  --no-save       Load nothing and save nothing: an empty, ephemeral chat.");
+        println!("  -n, --new       Start an empty chat and persist it normally.");
+        println!("  -c, --continue  Continue the most recent chat. The only way a");
+        println!("                  non-interactive run resumes one.");
+        println!("  -i, --interactive  Force the REPL even when stdin is not a terminal;");
+        println!("                  a prompt on argv runs as the session's first line.");
         println!("  --model NAME    Set the model to use (overrides config).");
         println!("  --system MSG    Set the system message (overrides config).");
         println!("  --output FORMAT Output format: pretty, raw, json, silent (default: pretty).");
@@ -252,6 +404,9 @@ fn main() {    // Durable attachment maintenance is exposed as a read-only repor
     }
 
     let mut no_save = false;
+    let mut new_flag = false;
+    let mut continue_flag = false;
+    let mut interactive_flag = false;
     let mut model_override: Option<String> = None;
     let mut system_override: Option<String> = None;
     let mut output_mode: String = "pretty".to_string();
@@ -262,6 +417,9 @@ fn main() {    // Durable attachment maintenance is exposed as a read-only repor
     while i < args.len() {
         match args[i].as_str() {
             "--no-save" => no_save = true,
+            "-n" | "--new" => new_flag = true,
+            "-c" | "--continue" => continue_flag = true,
+            "-i" | "--interactive" => interactive_flag = true,
             "--model" => model_override = Some(require_value(&args, &mut i, "--model")),
             "--system" => system_override = Some(require_value(&args, &mut i, "--system")),
             "--output" => {
@@ -293,11 +451,38 @@ fn main() {    // Durable attachment maintenance is exposed as a read-only repor
     }
     let prompt_args: Vec<&str> = prompt_args.iter().map(|s| s.as_str()).collect();
 
+    // ── Which mode, and which conversation ─────────────────────────────
+    // Three inputs decide this and none of them used to be announced: argv, the
+    // pipe, and the state flags.  A prompt on stdin makes the run a filter --
+    // one single-shot turn that owns no history -- and a non-terminal stdin with
+    // nothing on it is an error the caller sees, never a REPL nobody can answer.
+    let stdin = stdin_kind();
+    let piped_prompt = if prompt_args.is_empty() && !interactive_flag && stdin == StdinKind::Prompt {
+        match read_piped_prompt() {
+            Ok(text) => Some(text),
+            Err(e) => arg_error(&e),
+        }
+    } else {
+        None
+    };
+    let plan = match plan_invocation(
+        &prompt_args,
+        new_flag,
+        continue_flag,
+        interactive_flag,
+        no_save,
+        stdin,
+        piped_prompt,
+    ) {
+        Ok(p) => p,
+        Err(e) => arg_error(&e),
+    };
+
     if let Some(ref dir) = config_dir {
         pengy_core::config::set_config_dir(dir);
     }
 
-    let mut cli = PengyCli::new(no_save);
+    let mut cli = PengyCli::new(plan.no_save, plan.fresh, plan.resume);
 
     if let Some(ref model) = model_override {
         cli.config.model = model.clone();
@@ -307,12 +492,14 @@ fn main() {    // Durable attachment maintenance is exposed as a read-only repor
     }
     cli.output_mode = output_mode;
 
-    if prompt_args.is_empty() {
-        cli.run_interactive();
-    } else {
-        cli.run_single_shot(&prompt_args.join(" "));
-        if cli.truncation_failed {
-            std::process::exit(1);
+    match plan.mode {
+        // A prompt alongside --interactive runs as the session's first line.
+        Mode::Repl => cli.run_interactive(plan.prompt.as_deref()),
+        Mode::SingleShot => {
+            cli.run_single_shot(plan.prompt.as_deref().unwrap_or(""));
+            if cli.truncation_failed {
+                std::process::exit(1);
+            }
         }
     }
 }
@@ -321,6 +508,12 @@ struct PengyCli {
     config: Config,
     current_chat: Option<Chat>,
     no_save: bool,
+    /// This run may not inherit a conversation: `--new`, or `--no-save` without
+    /// an explicit `--continue` (which is what `-c --no-save` is for).
+    fresh: bool,
+    /// `--continue`: resume the newest chat.  The only way a non-interactive run
+    /// inherits one.
+    resume: bool,
     /// Report a failed mid-turn save once, not per write.
     save_warned: std::cell::Cell<bool>,
     /// Report the headless-confirmation notice once, not per tool call.
@@ -339,7 +532,7 @@ struct PengyCli {
 }
 
 impl PengyCli {
-    fn new(no_save: bool) -> Self {
+    fn new(no_save: bool, fresh: bool, resume: bool) -> Self {
         let config = config::load_config();
         *tools::USER_AGENT.lock().unwrap() = config.user_agent.clone();
         *tools::TOOL_TIMEOUT.lock().unwrap() = config.tool_timeout;
@@ -383,6 +576,11 @@ impl PengyCli {
             config,
             current_chat: None,
             no_save,
+            // --no-save governs the load side as well as the write side now, so
+            // it starts from nothing; an explicit --continue wins over that
+            // implied default.
+            fresh: fresh || (no_save && !resume),
+            resume,
             save_warned: std::cell::Cell::new(false),
             no_user_notice: std::cell::Cell::new(false),
             yolo_this_turn: false,
@@ -397,7 +595,27 @@ impl PengyCli {
         }
     }
 
-    fn run_interactive(&mut self) {
+    /// A chat to work in: on disk normally, in memory when ephemeral.
+    ///
+    /// `--no-save` must leave the store untouched -- including the empty
+    /// "New Chat" record `create_chat` writes on the way in, which used to
+    /// survive a no-save run and be resumed by the next one.
+    fn new_chat_record(&self, title: &str) -> Chat {
+        if self.no_save {
+            ephemeral_chat(title)
+        } else {
+            chat_manager::create_chat(title).unwrap()
+        }
+    }
+
+    /// The most recent saved chat, or None (the index can outlive its file).
+    fn newest_chat(&self) -> Option<Chat> {
+        chat_manager::load_index()
+            .first()
+            .and_then(|e| chat_manager::get_chat(&e.id))
+    }
+
+    fn run_interactive(&mut self, first_line: Option<&str>) {
         println!();
         print_box(
             "",
@@ -408,9 +626,10 @@ impl PengyCli {
             Some(71),
         );
 
-        // Summaries first; then read just the one chat we're resuming.
-        let chats = chat_manager::load_index();
-        self.current_chat = chats.first().and_then(|e| chat_manager::get_chat(&e.id));
+        // Which conversation to open: the newest, unless --new / --no-save asked
+        // for a fresh one.  An ephemeral run must not even write the empty
+        // record, or there would be something for the next run to resume.
+        self.current_chat = if self.fresh { None } else { self.newest_chat() };
         if self.current_chat.is_some() {
             let chat = self.current_chat.as_ref().unwrap();
             let msg_count = chat.messages.len();
@@ -435,8 +654,12 @@ impl PengyCli {
                 }
             }
         } else {
-            self.current_chat = Some(chat_manager::create_chat("New Chat").unwrap());
-            println!("{}New chat created.{}", DIM, RESET);
+            self.current_chat = Some(self.new_chat_record("New Chat"));
+            if self.no_save {
+                println!("{}New chat (not saved).{}", DIM, RESET);
+            } else {
+                println!("{}New chat created.{}", DIM, RESET);
+            }
         }
 
         println!(
@@ -448,6 +671,10 @@ impl PengyCli {
         );
 
         self.set_sudo_provider();
+
+        if let Some(line) = first_line {
+            self.dispatch_text(line);
+        }
 
         loop {
             // A message typed while the last turn ran goes out before we ask for
@@ -557,45 +784,33 @@ impl PengyCli {
         self.single_shot = true;
         self.set_sudo_provider();
 
-        if self.no_save {
-            let chat = Chat {
-                id: uuid_v4(),
-                title: truncate(prompt_text, 50),
-                messages: vec![ChatMessage {
-                    role: "user".into(),
-                    content: Some(serde_json::Value::String(prompt_text.to_string())),
-                    attachments: vec![],
-                    tool_calls: vec![],
-                    tool_call_id: None,
-                    reasoning_content: None,
-                    reasoning: None,
-                    reasoning_details: None,
-                    ts: None,
-                }],
-                created_at: chrono_now(),
-                model: None,
-                reasoning_effort: None,
-                last_response_tokens_per_second: None,
-                usage: None,
-                title_source: None,
-            };
-            self.current_chat = Some(chat);
-        } else {
-            let mut chat = chat_manager::create_chat(&truncate(prompt_text, 50)).unwrap();
-            chat.messages.push(ChatMessage {
-                role: "user".into(),
-                content: Some(serde_json::Value::String(prompt_text.to_string())),
-                attachments: vec![],
-                tool_calls: vec![],
-                tool_call_id: None,
-                reasoning_content: None,
-                reasoning: None,
-                reasoning_details: None,
-                ts: Some(chat_manager::now_ts()),
-            });
-            chat_manager::save_chat(&chat).ok();
-            self.current_chat = Some(chat);
+        // Which conversation this turn belongs to.  A single-shot run starts a
+        // new chat -- it must never inherit one just because a session happens
+        // to exist -- so the only way in is an explicit --continue.
+        let mut chat = if self.resume { self.newest_chat() } else { None };
+        if chat.is_none() {
+            if self.resume {
+                eprintln!("Nothing to continue; starting a new chat.");
+            }
+            chat = Some(self.new_chat_record("New Chat"));
         }
+        let mut chat = chat.unwrap();
+        if chat.title == "New Chat" {
+            chat.title = truncate(prompt_text, 50);
+        }
+        chat.messages.push(ChatMessage {
+            role: "user".into(),
+            content: Some(serde_json::Value::String(prompt_text.to_string())),
+            attachments: vec![],
+            tool_calls: vec![],
+            tool_call_id: None,
+            reasoning_content: None,
+            reasoning: None,
+            reasoning_details: None,
+            ts: Some(chat_manager::now_ts()),
+        });
+        persist_chat(self.no_save, &chat);
+        self.current_chat = Some(chat);
 
         self.drive_chat();
         self.clear_sudo_provider();
@@ -1435,7 +1650,7 @@ impl PengyCli {
     }
 
     fn cmd_new(&mut self) {
-        self.current_chat = Some(chat_manager::create_chat("New Chat").unwrap());
+        self.current_chat = Some(self.new_chat_record("New Chat"));
         println!("{}✓ New chat created.{}", GREEN, RESET);
     }
 
@@ -1610,7 +1825,7 @@ impl PengyCli {
         let old_title = chat.title.clone();
         chat.title = new_title.clone();
         chat.title_source = Some(chat_manager::TITLE_SOURCE_USER.into());
-        chat_manager::save_chat(chat).ok();
+        persist_chat(self.no_save, chat);
         println!(
             "{}✓ Renamed:{} {}{}{} → {}{}{}",
             GREEN, RESET, BOLD, old_title, RESET, BOLD, new_title, RESET
@@ -1638,7 +1853,7 @@ impl PengyCli {
         let old_title = chat.title.clone();
         chat.title = new_title.clone();
         chat.title_source = Some(chat_manager::TITLE_SOURCE_MODEL.into());
-        chat_manager::save_chat(chat).ok();
+        persist_chat(self.no_save, chat);
         println!(
             "{}✓ Renamed:{} {}{}{} → {}{}{}",
             GREEN, RESET, BOLD, sanitize_display(&old_title), RESET, BOLD, new_title, RESET
@@ -1968,7 +2183,7 @@ impl PengyCli {
         }
 
         if let Some(ref chat) = self.current_chat {
-            chat_manager::save_chat(chat).ok();
+            persist_chat(self.no_save, chat);
         }
 
         let Some(loaded) = chat_manager::get_chat(&chats[idx].id) else {
@@ -2157,7 +2372,7 @@ impl PengyCli {
                     RESET
                 );
             } else {
-                self.current_chat = Some(chat_manager::create_chat("New Chat").unwrap());
+                self.current_chat = Some(self.new_chat_record("New Chat"));
                 println!("{}New chat created.{}", DIM, RESET);
             }
         }
@@ -2471,7 +2686,7 @@ impl PengyCli {
             "{}Compacted:{} elided tool results older than {} turns. ({} -> {} messages)",
             GREEN, RESET, turns, old_count, new_count
         );
-        chat_manager::save_chat(chat).ok();
+        persist_chat(self.no_save, chat);
     }
 
     /// Delete the last N raw messages (default 1) from the current chat.
@@ -2512,7 +2727,7 @@ impl PengyCli {
         for _ in 0..n.min(before) {
             chat.messages = chat_manager::redact_last_message(&chat.messages);
         }
-        chat_manager::save_chat(chat).ok();
+        persist_chat(self.no_save, chat);
 
         let removed = before - chat.messages.len();
         let after = chat.messages.len();
@@ -3481,5 +3696,139 @@ mod tests {
             assert!(visual_width(&line) <= 16, "line was {line:?}");
             assert_eq!(visual_width(&pad_to_width(&line, 16)), 16);
         }
+    }
+
+    // ── The invocation contract (spec.md, "Invocation: where the prompt comes
+    // from") ─────────────────────────────────────────────────────
+    //
+    // plan_invocation is pure so every row of the table is a test without a
+    // terminal, a pipe or a model. The Python edition drives the same table
+    // end-to-end (tests/test_cli_invocation.py); this is the edition that cannot
+    // stand up a stub endpoint cheaply, so it pins the decision and leaves the
+    // IO to one thin function each.
+    use super::{ephemeral_chat, plan_invocation, Mode, StdinKind};
+
+    fn plan(
+        args: &[&str],
+        new: bool,
+        cont: bool,
+        interactive: bool,
+        no_save: bool,
+        kind: StdinKind,
+        piped: Option<&str>,
+    ) -> Result<super::Plan, String> {
+        plan_invocation(args, new, cont, interactive, no_save, kind, piped.map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn a_terminal_with_no_prompt_is_the_repl() {
+        let p = plan(&[], false, false, false, false, StdinKind::Terminal, None).unwrap();
+        assert_eq!(p.mode, Mode::Repl);
+        assert_eq!(p.prompt, None);
+        assert!(!p.piped && !p.no_save && !p.fresh && !p.resume);
+    }
+
+    #[test]
+    fn a_piped_prompt_is_one_ephemeral_turn() {
+        let p = plan(&[], false, false, false, false, StdinKind::Prompt, Some("a\nb\nc")).unwrap();
+        assert_eq!(p.mode, Mode::SingleShot);
+        // The whole pipe, not a line at a time.
+        assert_eq!(p.prompt.as_deref(), Some("a\nb\nc"));
+        assert!(p.piped, "the prompt came from stdin");
+        // Ephemeral by default: nothing is loaded and nothing is saved.
+        assert!(p.no_save);
+    }
+
+    #[test]
+    fn an_empty_pipe_is_an_error() {
+        let err = plan(&[], false, false, false, false, StdinKind::Prompt, Some("")).unwrap_err();
+        assert_eq!(err, "no prompt given on argv or stdin");
+    }
+
+    #[test]
+    fn devnull_never_opens_the_repl() {
+        // The cron case: a unit that forgot its prompt used to inherit a session.
+        let err = plan(&[], false, false, false, false, StdinKind::Nothing, None).unwrap_err();
+        assert_eq!(err, "no prompt given on argv or stdin");
+    }
+
+    #[test]
+    fn an_argv_prompt_under_devnull_keeps_its_history() {
+        // Ephemeral keys on where the prompt came from, not on "stdin is not a tty".
+        let p = plan(&["hello"], false, false, false, false, StdinKind::Nothing, None).unwrap();
+        assert_eq!(p.mode, Mode::SingleShot);
+        assert_eq!(p.prompt.as_deref(), Some("hello"));
+        assert!(!p.piped);
+        assert!(!p.no_save, "an argv prompt still records history");
+    }
+
+    #[test]
+    fn an_argv_prompt_wins_over_a_pipe() {
+        let p = plan(&["hello"], false, false, false, false, StdinKind::Prompt, Some("ignored")).unwrap();
+        assert_eq!(p.prompt.as_deref(), Some("hello"));
+        assert!(!p.piped);
+        assert!(!p.no_save);
+    }
+
+    #[test]
+    fn continue_is_the_only_way_a_pipe_resumes() {
+        let p = plan(&[], false, true, false, false, StdinKind::Prompt, Some("and then?")).unwrap();
+        assert!(p.resume);
+        // The prompt did arrive on stdin -- that is what `piped` records -- but
+        // an explicit -c overrides what it would otherwise imply.
+        assert!(p.piped);
+        assert!(!p.no_save, "an explicit flag beats the piped default");
+    }
+
+    #[test]
+    fn continue_with_no_save_reads_without_writing() {
+        let p = plan(&[], false, true, false, true, StdinKind::Prompt, Some("and then?")).unwrap();
+        assert!(p.resume && p.no_save);
+    }
+
+    #[test]
+    fn new_wins_over_the_piped_default_and_persists() {
+        let p = plan(&[], true, false, false, false, StdinKind::Prompt, Some("hello")).unwrap();
+        assert!(p.fresh);
+        assert!(!p.no_save);
+    }
+
+    #[test]
+    fn new_and_continue_together_are_a_usage_error() {
+        let err = plan(&[], true, true, false, false, StdinKind::Nothing, None).unwrap_err();
+        assert_eq!(err, "--new and --continue cannot be combined");
+    }
+
+    #[test]
+    fn no_save_on_a_terminal_is_the_repl_with_nothing_loaded_or_saved() {
+        let p = plan(&[], false, false, false, true, StdinKind::Terminal, None).unwrap();
+        assert_eq!(p.mode, Mode::Repl);
+        assert!(p.no_save);
+        // new() turns that into "do not resume" unless --continue was given.
+        assert!(p.no_save && !p.resume);
+    }
+
+    #[test]
+    fn interactive_forces_the_repl_without_reading_stdin() {
+        let p = plan(&[], false, false, true, false, StdinKind::Prompt, Some("ignored")).unwrap();
+        assert_eq!(p.mode, Mode::Repl);
+        assert_eq!(p.prompt, None);
+        assert!(!p.piped, "nothing was taken from stdin");
+        assert!(!p.no_save);
+    }
+
+    #[test]
+    fn interactive_runs_an_argv_prompt_as_the_first_line() {
+        let p = plan(&["hello"], false, false, true, false, StdinKind::Nothing, None).unwrap();
+        assert_eq!(p.mode, Mode::Repl);
+        assert_eq!(p.prompt.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn an_ephemeral_chat_lives_only_in_memory() {
+        let chat = ephemeral_chat("New Chat");
+        assert!(!chat.id.is_empty());
+        assert_eq!(chat.title, "New Chat");
+        assert!(chat.messages.is_empty());
     }
 }
