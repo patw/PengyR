@@ -1789,7 +1789,7 @@ checksum = "35fb2e5f958ec131621fdd531e9fc186ed768cbe395337403ae56c17a74c68ec"
 
 [[package]]
 name = "pengy-cli"
-version = "1.17.0"
+version = "1.17.1"
 dependencies = [
  "jiff",
  "libc",
@@ -1806,7 +1806,7 @@ dependencies = [
 
 [[package]]
 name = "pengy-web"
-version = "1.17.0"
+version = "1.17.1"
 dependencies = [
  "axum",
  "base64",
@@ -1823,7 +1823,7 @@ dependencies = [
 
 [[package]]
 name = "pengy_core"
-version = "1.17.0"
+version = "1.17.1"
 dependencies = [
  "base64",
  "dirs",
