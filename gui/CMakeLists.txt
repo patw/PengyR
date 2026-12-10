@@ -316,4 +316,13 @@ if(PENGY_BUILD_TESTS)
     )
   endif()
   add_test(NAME pengy_window_geometry_test COMMAND pengy_window_geometry_test)
+
+  # The question dialog's options wrap. No window, no worker and no Rust core:
+  # the option row is the unit under test, so the test builds it directly rather
+  # than standing up a MainWindow to reach it.
+  add_executable(pengy_question_option_wrap_test tests/test_question_option_wrap.cpp)
+  target_compile_definitions(pengy_question_option_wrap_test PRIVATE PENGY_UNIT_TEST)
+  target_include_directories(pengy_question_option_wrap_test PRIVATE ${CMAKE_SOURCE_DIR})
+  target_link_libraries(pengy_question_option_wrap_test PRIVATE Qt6::Core Qt6::Widgets Qt6::Test)
+  add_test(NAME pengy_question_option_wrap_test COMMAND pengy_question_option_wrap_test)
 endif()
