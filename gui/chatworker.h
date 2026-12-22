@@ -20,7 +20,7 @@ public:
     void start(const QString& baseUrl, const QString& apiKey,
                const QString& model, const QJsonArray& messages,
                const QString& toolConfirmation, const QString& reasoningEffort,
-               bool preserveReasoning);
+               bool preserveReasoning, bool stream);
 
     void setRecoveryChatId(const QString& id) { QByteArray bytes = id.toUtf8(); pengy_run_set_recovery(m_run, bytes.constData()); }
     void cancel();
@@ -60,6 +60,7 @@ private:
     // Parameters
     QString m_baseUrl, m_apiKey, m_model, m_messagesJson, m_toolConfirmation, m_reasoningEffort;
     bool m_preserveReasoning = false;
+    bool m_stream = false;
 
     // Per-run tool context handle (Rust Arc<ToolContext>).
     PengyRun* m_run = nullptr;

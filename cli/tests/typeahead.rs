@@ -108,7 +108,7 @@ fn spawn_stub(plan: Vec<(u64, String)>) -> Stub {
                         "stop",
                     ),
                 };
-                let payload = serde_json::json!({
+                let payload_value = serde_json::json!({
                     "id": "chatcmpl-stub",
                     "object": "chat.completion",
                     "created": 0,
@@ -119,15 +119,76 @@ fn spawn_stub(plan: Vec<(u64, String)>) -> Stub {
                         "finish_reason": finish
                     }],
                     "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
-                })
-                .to_string();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    payload.len(),
-                    payload
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
+                });
+                if body.contains("\"stream\":true") {
+                    // The CLI streams by default: replay the canned completion
+                    // as SSE chunks.
+                    let mut deltas: Vec<(serde_json::Value, Option<String>)> = Vec::new();
+                    let text = message["content"].as_str().unwrap_or("");
+                    if !text.is_empty() {
+                        let mut first = true;
+                        let mut chunk = String::new();
+                        for ch in text.chars() {
+                            chunk.push(ch);
+                            if chunk.chars().count() >= 4 {
+                                let mut d = serde_json::json!({"content": chunk});
+                                if first { d["role"] = serde_json::json!("assistant"); first = false; }
+                                deltas.push((d, None));
+                                chunk = String::new();
+                            }
+                        }
+                        if !chunk.is_empty() {
+                            let mut d = serde_json::json!({"content": chunk});
+                            if first { d["role"] = serde_json::json!("assistant"); }
+                            deltas.push((d, None));
+                        }
+                    }
+                    if let Some(calls) = message["tool_calls"].as_array() {
+                        for tc in calls {
+                            deltas.push((serde_json::json!({"tool_calls": [{
+                                "index": 0,
+                                "id": tc["id"],
+                                "type": "function",
+                                "function": {
+                                    "name": tc["function"]["name"],
+                                    "arguments": tc["function"]["arguments"],
+                                }
+                            }]}), None));
+                        }
+                    }
+                    deltas.push((serde_json::json!({}), Some(finish.to_string())));
+                    let mut out = String::new();
+                    for (delta, fr) in deltas {
+                        out.push_str(&format!("data: {}\n\n", serde_json::json!({
+                            "id": "chatcmpl-stub",
+                            "object": "chat.completion.chunk",
+                            "created": 0,
+                            "model": "stub",
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": fr}],
+                        })));
+                    }
+                    out.push_str(&format!("data: {}\n\n", serde_json::json!({
+                        "id": "chatcmpl-stub", "object": "chat.completion.chunk",
+                        "created": 0, "model": "stub", "choices": [],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                    })));
+                    out.push_str("data: [DONE]\n\n");
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+                        out
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                } else {
+                    let payload = payload_value.to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
             });
         }
     });

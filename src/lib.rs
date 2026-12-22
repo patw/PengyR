@@ -17,6 +17,7 @@ pub mod image_utils;
 pub mod image_capabilities;
 pub mod llm_client;
 pub mod model_cache;
+pub mod stream_markdown;
 pub mod task_manager;
 pub mod text_attach;
 pub mod tool_args;
@@ -436,6 +437,7 @@ pub extern "C" fn pengy_llm_chat_run(
     tool_confirmation: *const c_char,
     reasoning_effort: *const c_char,
     preserve_reasoning: bool,
+    stream: bool,
     confirm_state: *mut ConfirmState,
     sudo_state: *mut SudoState,
     question_state: *mut QuestionState,
@@ -529,6 +531,7 @@ pub extern "C" fn pengy_llm_chat_run(
             config::load_config().llm_timeout,
             config::load_config().attachment_context_keep_turns,
             &ts_mode,
+            stream,
             event_tx,
             confirm_rx,
             cancel2,

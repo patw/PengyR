@@ -72,6 +72,7 @@ async fn attachment_reference_image_recovery_preserves_history_and_retries_once(
         10,
         4,
         "off",
+        false,
         event_tx,
         confirm_rx,
         Arc::new(AtomicBool::new(false)),

@@ -56,6 +56,12 @@ pub struct Config {
     #[serde(default)]
     pub preserve_reasoning: bool,
 
+    /// Stream replies as they arrive (GUI, CLI and web). On by default;
+    /// `false` restores the classic all-at-once render. The persisted message
+    /// is identical either way.
+    #[serde(default = "default_stream")]
+    pub stream: bool,
+
     /// Number of recent turns to keep when compacting context. 0 = keep all.
     #[serde(default)]
     pub context_keep_turns: usize,
@@ -180,6 +186,7 @@ fn default_timestamps_in_provider_view() -> String {
 }
 fn default_compact_at_percent() -> u64 { 75 }
 fn default_show_node_in_label() -> bool { true }
+fn default_stream() -> bool { true }
 fn default_auto_context_recovery() -> bool { true }
 fn default_recovery_keep_turns() -> usize { 3 }
 fn default_output_token_parameter() -> String { "max_tokens".into() }
@@ -229,6 +236,7 @@ impl Default for Config {
             timestamps_in_provider_view: default_timestamps_in_provider_view(),
             reasoning_effort: String::new(),
             preserve_reasoning: false,
+            stream: true,
             context_keep_turns: 0,
             auto_context_recovery: true,
             recovery_keep_turns: 3,
@@ -414,6 +422,11 @@ fn merge_saved(raw: &serde_json::Value) -> Config {
                     if let Some(v) = obj.get("preserve_reasoning") {
                         if let Some(b) = v.as_bool() {
                             config.preserve_reasoning = b;
+                        }
+                    }
+                    if let Some(v) = obj.get("stream") {
+                        if let Some(b) = v.as_bool() {
+                            config.stream = b;
                         }
                     }
                     if let Some(b) = obj.get("auto_context_recovery").and_then(|v| v.as_bool()) { config.auto_context_recovery = b; }
@@ -794,6 +807,7 @@ mod tests {
             timestamps_in_provider_view: "tools+user".into(),
             reasoning_effort: "high".into(),
             preserve_reasoning: true,
+            stream: true,
             context_keep_turns: 5,
             auto_context_recovery: true,
             recovery_keep_turns: 3,

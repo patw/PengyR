@@ -21,7 +21,7 @@ PengyR is a Rust + Qt6 rewrite of [Pengy](https://github.com/patw/pengy) — a l
 - **CLI:** Rust binary with ANSI terminal output, rpassword for sudo
 - **Web UI:** Axum + SSE streaming, Bootstrap 5 (CDN)
 - **Async Runtime:** tokio (multi-threaded, 4 workers)
-- **LLM Client:** `reqwest` (HTTP/HTTPS) + `serde_json` (OpenAI API types); `primp` for browser-grade TLS fingerprinting on web_search
+- **LLM Client:** `reqwest` (HTTP/HTTPS) + `serde_json` (OpenAI API types); `primp` for browser-grade TLS fingerprinting on web_search; completions stream by default (`stream: false` = batch)
 - **Markdown Rendering:** Qt's built-in QTextBrowser markdown subset + custom regex transforms (GUI); simple regex-based converter (Web)
 - **FFI Boundary:** Rust `extern "C"` → C++ header `pengy_ffi.h`
 - **Storage:** JSON files in `~/.config/pengy/` (shared with Python Pengy and PengyCPP)
@@ -487,12 +487,15 @@ The server prints its URL on startup; it does not auto-open a browser.
 
 | Type | Payload | Browser action |
 |------|---------|---------------|
-| `assistant_message` | `html` | Append the narration written alongside tool calls |
+| `assistant_message` | `html` | Append the narration written alongside tool calls (includes the collapsed reasoning card when the message carries reasoning) |
 | `tool_request` | `name`, `args`, `auto_approved` | Append tool card; if not auto-approved, show confirmation modal |
 | `question_request` / `question_result` | questions / answers | `ask_user_question` card |
 | `request_started` / `retrying` / `context_compacted` / `notice` | status fields / message | Status line during backoff; notice card |
 | `tool_result` | `content`, `declined` | Update tool card body and badge |
-| `final_response` | `html`, `usage`, `cumulative_usage` | Append assistant bubble; `cumulative_usage` (running total across the chat, via `chat_manager::add_usage`) updates the navbar token badge |
+| `delta` | `tail`, plus `html` only when the settled-block HTML changed | Update the live assistant bubble: committed markdown HTML + plain growing tail |
+| `reasoning_delta` | `text` | Append live thinking to the live reasoning card; hidden once answer text starts |
+| `stream_reset` | `message` | Discard the live bubble (mid-reply drop before the one retry); show a notice |
+| `final_response` | `html`, `usage`, `cumulative_usage` | Replace any live bubble with the assistant bubble; `cumulative_usage` (running total across the chat, via `chat_manager::add_usage`) updates the navbar token badge |
 | `sudo_request` | `host` (string, or null for local) | Show sudo password modal naming the host |
 | `error` | `message` | Append error alert, re-enable input |
 | `keepalive` | — | SSE comment (`: keepalive`); browser ignores |
@@ -531,7 +534,7 @@ User message appended to chat view and message history
 System message rendered (templates filled) and prepended
        │
        ▼
-LLM API call (non-streaming, full response at once)
+LLM API call (streamed by default; stream: false = one full response)
        │
        ├── No tool calls → render final response → save chat
        │
@@ -623,6 +626,7 @@ Shared with Python Pengy and PengyCPP at `~/.config/pengy/`.
 | `tool_confirmation` | string | `"none"` | `"all"` (YOLO), `"safe"` (read-only auto), `"none"` (prompt all) |
 | `reasoning_effort` | string | `""` | Passed as `reasoning_effort` on API calls when set (`none`…`max`; `""` = provider default) |
 | `preserve_reasoning` | bool | `false` | Keep reasoning fields on assistant messages sent back to the API |
+| `stream` | bool | `true` | Stream replies as they arrive (GUI, CLI, Web). `false` restores the classic all-at-once render; the persisted message is identical either way |
 | `context_keep_turns` | int | `0` | Recent turns whose tool results are kept; older ones elided. 0 = keep all |
 | `attachment_context_keep_turns` | int | `4` | Recent turns whose durable image attachments are resolved into provider requests; `0` sends no historical attachments |
 | `ui_scale` | int | `100` | Sets `QT_SCALE_FACTOR` on next launch (75/100/110/125/135/150/175/200); CLI ignores it |
@@ -782,7 +786,18 @@ build_windows.bat
 
 **Message schema compatibility:** Chat messages use the same JSON schema as Python Pengy — `{"role": "user", "content": "..."}`, `{"role": "assistant", "content": "...", "tool_calls": [...]}`, `{"role": "tool", "tool_call_id": "...", "content": "..."}`. The internal ChatView representation uses unified `tool_block` messages (combining request + result) for rendering, but the persisted format matches the Python version exactly.
 
-**Non-streaming API calls:** The LLM client uses non-streaming completions (no `stream: true`). Full responses render at once. This simplifies the architecture and is acceptable because tool call round-trips dominate latency for agentic workflows.
+**Streaming by default, batch as fallback (v1.18.0):** The LLM client requests a streamed
+completion by default (`stream: true`). Deltas are **view events only** (never persisted,
+never executed, never sent back); the chunk stream is reassembled into the ordinary
+completion shape so the length/context checks, tool loop, retry policy and persistence run
+the batch code unchanged. `stream: false` restores batch requests exactly. Same contract as
+the Python edition (`pengy/core/llm_client.py::_stream_request`): coalesced 64-char / 0.05 s
+`delta` and `reasoning_delta` events; a post-delta drop emits `stream_reset` and retries
+once, a second drop raises the `stream_interrupted` error and nothing partial is saved; a
+pre-delta failure is retried invisibly; `stream_options.include_usage` (400 → retry once
+without it); tool-call fragments buffered until the stream ends. Frontends render settled
+markdown blocks (`stream_markdown::stream_markdown_prefix`) as markdown and the growing tail
+as plain text; live reasoning shows in the reasoning card, expanded until answer text starts.
 
 **Sudo via `SUDO_ASKPASS`:** Same approach as Python Pengy — detect `sudo` in bash commands, prompt for password, then rewrite every `sudo` to `sudo -A` and point `SUDO_ASKPASS` at a 0700 script in a private temp directory that `cat`s a 0600 password file beside it (never an environment variable, which every child of the command could print). The directory is removed when the command ends, or by the CLI's signal path (`cleanup_askpass_helpers`). Password cached in memory for the duration of the LLM run. No PTY complexity. See Python Pengy's spec for why this replaced piping the password to stdin with a single `sudo -S` rewrite: that broke on pipelines, redirects, earlier stdin readers, and any second `sudo`.
 

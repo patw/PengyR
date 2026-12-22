@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include <QTimer>
 #include "chatlabels.h"
 #include <QShortcut>
 #include "toolconfirmdialog.h"
@@ -1160,10 +1161,11 @@ void MainWindow::processResponse(TabSession* session, const QJsonArray& apiMessa
         ? session->chat["reasoning_effort"].toString()
         : m_config["reasoning_effort"].toString();
     bool preserveReasoning = m_config["preserve_reasoning"].toBool(false);
+    bool streamReplies = m_config["stream"].toBool(true);
 
     connect(thread, &QThread::started, worker, [worker, baseUrl, apiKey, model,
-            apiMessages, tc, re, preserveReasoning]() {
-        worker->start(baseUrl, apiKey, model, apiMessages, tc, re, preserveReasoning);
+            apiMessages, tc, re, preserveReasoning, streamReplies]() {
+        worker->start(baseUrl, apiKey, model, apiMessages, tc, re, preserveReasoning, streamReplies);
     });
 
     connect(worker, &ChatWorker::eventReceived, this, &MainWindow::onWorkerEvent,
@@ -1194,6 +1196,31 @@ void MainWindow::onWorkerEvent(const QString& eventJson) {
 
     QJsonObject event = QJsonDocument::fromJson(eventJson.toUtf8()).object();
     QString type = event["type"].toString();
+
+    // Live streaming: coalesce deltas on a 120 ms timer (<= ~8 repaints/s) and
+    // paint into the live bubble. Everything here is view state -- the live
+    // bubble is never persisted; the finished message replaces it.
+    if (type == "delta" || type == "reasoning_delta") {
+        const QString text = event["text"].toString();
+        if (text.isEmpty()) return;
+        if (type == "reasoning_delta") session->streamReasoningPending += text;
+        else session->streamPending += text;
+        if (session->streamFlushScheduled) return;
+        session->streamFlushScheduled = true;
+        QTimer::singleShot(120, this, [this, session]() { flushStream(session); });
+        return;
+    }
+    if (type == "stream_reset") {
+        // A mid-reply drop: the partial answer is discarded before the one
+        // retry. The live bubble goes away and a notice card says why.
+        endStream(session);
+        session->chatView->streamDiscard(false);
+        const QString notice = event["message"].toString();
+        session->chatView->appendMessageText("notice", notice.isEmpty()
+            ? QString::fromUtf8("Connection dropped mid-reply — partial answer discarded, retrying once.")
+            : notice);
+        return;
+    }
 
     // Tick the token count during the turn: intermediate events (tool_request /
     // question_request) carry the running turn usage, so the sidebar can
@@ -1279,6 +1306,8 @@ void MainWindow::onWorkerEvent(const QString& eventJson) {
 
     } else if (type == "assistant_tool_calls") {
         QJsonObject msg = event["message"].toObject();
+        endStream(session);
+        session->chatView->streamDiscard(false);
         // A narration message is a real assistant turn, so it carries a time.
         if (!msg["content"].toString().trimmed().isEmpty() && !msg.contains("ts"))
             msg["ts"] = localTimestamp();
@@ -1291,6 +1320,10 @@ void MainWindow::onWorkerEvent(const QString& eventJson) {
         QJsonArray messages = session->chat["messages"].toArray();
         messages.append(msg);
         session->chat["messages"] = messages;
+        // Persist mid-turn: a crash or kill between the tool call and its
+        // result must not lose the round (the Python edition saves here too).
+        QByteArray saved = QJsonDocument(session->chat).toJson(QJsonDocument::Compact);
+        pengy_chat_save(saved.constData());
 
     } else if (type == "tool_result") {
         session->toolRunning = false;
@@ -1309,10 +1342,34 @@ void MainWindow::onWorkerEvent(const QString& eventJson) {
         QJsonArray messages = session->chat["messages"].toArray();
         messages.append(toolMsg);
         session->chat["messages"] = messages;
+        // Persist the completed round (see the assistant_tool_calls save).
+        QByteArray saved = QJsonDocument(session->chat).toJson(QJsonDocument::Compact);
+        pengy_chat_save(saved.constData());
     }
 }
 
+void MainWindow::endStream(TabSession* session) {
+    session->streamPending.clear();
+    session->streamReasoningPending.clear();
+    session->streamFlushScheduled = false;
+}
+
+void MainWindow::flushStream(TabSession* session) {
+    session->streamFlushScheduled = false;
+    const QString reasoning = session->streamReasoningPending;
+    const QString text = session->streamPending;
+    session->streamReasoningPending.clear();
+    session->streamPending.clear();
+    if (!reasoning.isEmpty())
+        session->chatView->streamAppendReasoning(reasoning, text.isEmpty());
+    if (!text.isEmpty())
+        session->chatView->streamAppend(text);
+}
+
 void MainWindow::handleFinalResponse(TabSession* session, const QJsonObject& response) {
+    // The live bubble was view-only; the finished message below replaces it.
+    endStream(session);
+    session->chatView->streamDiscard(false);
     QString content = response["content"].toString();
 
     // Accumulate into chat["usage"] rather than overwrite: LLM events report
@@ -1376,6 +1433,17 @@ void MainWindow::handleFinalResponse(TabSession* session, const QJsonObject& res
 // model had said.  Mirrors the Python edition's MainWindow._on_worker_error.
 void MainWindow::handleTurnError(TabSession* session, const QJsonObject& event) {
     const bool credential = event["kind"].toString() == "credentials";
+    // A partial streamed reply is salvageable on screen but it is NOT an
+    // answer: keep the bubble, label it, persist nothing.
+    {
+        const QString pending = session->streamPending;
+        const QString reasoning = session->streamReasoningPending;
+        endStream(session);
+        if (!reasoning.isEmpty()) session->chatView->streamAppendReasoning(reasoning, false);
+        if (!pending.isEmpty()) session->chatView->streamAppend(pending, false);
+        session->chatView->streamMarkIncomplete(
+            QString::fromUtf8("Incomplete — the reply was cut off and was not saved."));
+    }
     session->chatView->appendMessageText(
         "error",
         (credential ? QString::fromUtf8("\u274c ") : QString("Error: "))
@@ -1530,6 +1598,18 @@ void MainWindow::abandonWorkerFor(TabSession* session) {
 
     session->worker = nullptr;
     session->workerThread = nullptr;
+    // A live streaming bubble belongs to the worker that was filling it.
+    // Abandoned mid-stream (Stop, tab closed, worker replaced) it becomes a
+    // labelled partial: never extended by a later turn, never persisted.
+    if (session->chatView) {
+        const QString pending = session->streamPending;
+        const QString reasoning = session->streamReasoningPending;
+        endStream(session);
+        if (!reasoning.isEmpty()) session->chatView->streamAppendReasoning(reasoning, false);
+        if (!pending.isEmpty()) session->chatView->streamAppend(pending, false);
+        session->chatView->streamMarkIncomplete(
+            QString::fromUtf8("Interrupted — partial reply, not saved."));
+    }
 }
 
 void MainWindow::reapAbandonedWorkers() {

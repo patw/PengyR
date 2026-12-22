@@ -460,6 +460,16 @@ enum SseEvent {
     AssistantMessage {
         html: String,
     },
+    /// Live answer text while a streamed reply is being read: the whole
+    /// in-progress tail, plus the settled-block HTML whenever it changed
+    /// (self-contained state — a reconnecting browser rebuilds from any one
+    /// delta event, with no delta replay math).
+    Delta { tail: String, html: Option<String> },
+    /// Live thinking while a streamed reply is being read.
+    ReasoningDelta { text: String },
+    /// A mid-reply stream drop: the partial was discarded before the one
+    /// retry. The browser clears its live bubble and shows the notice.
+    StreamReset { message: String },
     FinalResponse {
         html: String,
         usage: llm_client::Usage,
@@ -702,6 +712,19 @@ fn sse_event_to_json(event: &SseEvent) -> String {
             "html": html,
         })
         .to_string(),
+        SseEvent::Delta { tail, html } => {
+            let mut v = serde_json::json!({"type": "delta", "tail": tail});
+            if let Some(h) = html {
+                v["html"] = serde_json::Value::String(h.clone());
+            }
+            v.to_string()
+        }
+        SseEvent::ReasoningDelta { text } => {
+            serde_json::json!({"type": "reasoning_delta", "text": text}).to_string()
+        }
+        SseEvent::StreamReset { message } => {
+            serde_json::json!({"type": "stream_reset", "message": message}).to_string()
+        }
         SseEvent::FinalResponse {
             html,
             usage,
@@ -888,6 +911,7 @@ impl WebWorker {
             let pr = config.preserve_reasoning;
             let lt = config.llm_timeout;
             let ts_mode = config.timestamps_in_provider_view.clone();
+            let stream_flag = config.stream;
             let cancel2 = cancel.clone();
             let ctx_for_task = tool_ctx.clone();
             *ctx_for_task.recovery.lock().unwrap() = pengy_core::context_recovery::Options::configured(&config, &chat.id);
@@ -904,6 +928,7 @@ impl WebWorker {
                     lt,
                     config::load_config().attachment_context_keep_turns,
                     &ts_mode,
+                    stream_flag,
                     event_tx,
                     confirm_rx,
                     cancel2,
@@ -941,9 +966,35 @@ impl WebWorker {
                             cancel.clone(), done.clone(),
                             cmd_weak, sudo_state.clone());
 
+            // Live streaming state: the reply text so far, and the length of
+            // its settled-markdown prefix (already rendered to HTML).
+            let mut stream_raw = String::new();
+            let mut stream_cut = 0usize;
             loop {
                 match event_rx.recv().await {
+                    Some(LlmEvent::ReasoningDelta { text }) => {
+                        push_event(SseEvent::ReasoningDelta { text });
+                    }
+                    Some(LlmEvent::Delta { text }) => {
+                        stream_raw.push_str(&text);
+                        let cut = pengy_core::stream_markdown::stream_markdown_prefix(&stream_raw);
+                        let tail = stream_raw[cut..].to_string();
+                        let html = if cut > stream_cut {
+                            stream_cut = cut;
+                            Some(render_markdown(&stream_raw[..cut]))
+                        } else {
+                            None
+                        };
+                        push_event(SseEvent::Delta { tail, html });
+                    }
+                    Some(LlmEvent::StreamReset { message }) => {
+                        stream_raw.clear();
+                        stream_cut = 0;
+                        push_event(SseEvent::StreamReset { message });
+                    }
                     Some(LlmEvent::AssistantToolCalls { message }) => {
+                        stream_raw.clear();
+                        stream_cut = 0;
                         yolo_this_turn = false;
                         let preamble = message
                             .content
@@ -955,8 +1006,13 @@ impl WebWorker {
                         chat.messages.push(message);
                         save_progress(&mut chat, &save_warned);
                         if !preamble.is_empty() {
+                            let rid = chat.messages.len() - 1;
                             push_event(SseEvent::AssistantMessage {
-                                html: render_markdown(&preamble),
+                                html: format!(
+                                    "{}{}",
+                                    render_reasoning_html(&reasoning_text(&chat.messages[rid]), rid),
+                                    render_markdown(&preamble)
+                                ),
                             });
                         }
                     }
@@ -1134,6 +1190,8 @@ impl WebWorker {
                         usage,
                         ..
                     }) => {
+                        stream_raw.clear();
+                        stream_cut = 0;
                         chat.messages.push(message.unwrap_or(ChatMessage {
                             role: "assistant".into(),
                             content: Some(serde_json::Value::String(content.clone())),
@@ -1146,8 +1204,13 @@ impl WebWorker {
                             ts: None,
                         }));
                         let cumulative_usage = chat_manager::add_usage(&mut chat, &usage);
+                        let rid = chat.messages.len() - 1;
                         push_event(SseEvent::FinalResponse {
-                            html: render_markdown(&content),
+                            html: format!(
+                                "{}{}",
+                                render_reasoning_html(&reasoning_text(&chat.messages[rid]), rid),
+                                render_markdown(&content)
+                            ),
                             usage,
                             cumulative_usage,
                         });
@@ -2504,7 +2567,11 @@ fn group_messages(raw_messages: &[ChatMessage]) -> Vec<Turn> {
                 if !content.is_empty() {
                     turns.push(Turn {
                         turn_type: TurnType::Assistant {
-                            html: render_markdown(&content),
+                            html: format!(
+                                "{}{}",
+                                render_reasoning_html(&reasoning_text(msg), index),
+                                render_markdown(&content)
+                            ),
                             index,
                         },
                     });
@@ -2558,7 +2625,11 @@ fn group_messages(raw_messages: &[ChatMessage]) -> Vec<Turn> {
                 if !content.is_empty() {
                     turns.push(Turn {
                         turn_type: TurnType::Assistant {
-                            html: render_markdown(&content),
+                            html: format!(
+                                "{}{}",
+                                render_reasoning_html(&reasoning_text(msg), index),
+                                render_markdown(&content)
+                            ),
                             index,
                         },
                     });
@@ -2574,6 +2645,36 @@ fn group_messages(raw_messages: &[ChatMessage]) -> Vec<Turn> {
 }
 
 // ── Markdown rendering ───────────────────────────────────────────
+
+/// The model's reasoning text for a stored message, if any.
+fn reasoning_text(m: &ChatMessage) -> String {
+    m.reasoning_content
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Collapsible reasoning card for an assistant message, like the tool cards.
+/// Completed turns show it collapsed with a first-line preview (the live stream
+/// already showed the thinking expanded while the model was writing it).
+fn render_reasoning_html(reasoning: &str, rid: usize) -> String {
+    let trimmed = reasoning.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let first_line = trimmed.lines().next().unwrap_or("");
+    let preview = if first_line.chars().count() > 120 {
+        format!("{}…", first_line.chars().take(120).collect::<String>())
+    } else {
+        first_line.to_string()
+    };
+    format!(
+        r##"<div class="reasoning-card mb-1"><div class="reasoning-header" data-bs-toggle="collapse" data-bs-target="#reasoning-{rid}" role="button" aria-expanded="false"><i class="bi bi-lightbulb text-info" style="font-size:.8rem"></i><span class="fw-semibold">Reasoning</span><span class="reasoning-preview text-muted">{preview}</span><i class="bi bi-chevron-down ms-auto" style="font-size:.7rem"></i></div><div class="collapse" id="reasoning-{rid}"><pre class="reasoning-output">{body}</pre></div></div>"##,
+        preview = html_escape(&preview),
+        body = html_escape(trimmed),
+    )
+}
 
 fn render_markdown(text: &str) -> String {
     if text.is_empty() {
@@ -3102,6 +3203,12 @@ mod templates {
     .tool-summary {{ min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; font-size: 0.78rem; }}
     .tool-args, .tool-output {{ background: var(--pengy-code-bg); border-radius: 4px; padding: 0.5rem 0.6rem; margin-top: 0.4rem; max-height: 250px; overflow-y: auto; white-space: pre-wrap; word-break: break-all; font-size: 0.78rem; color: var(--pengy-code-fg); }}
     .msg-thinking {{ display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.85rem; color: var(--bs-secondary-color); font-size: 0.85rem; }}
+    /* Reasoning card (collapsible like tool cards) + live-stream bubble */
+    .reasoning-card {{ background: var(--bs-body-bg); border: 1px solid var(--bs-border-color); border-left: 3px solid var(--bs-info); border-radius: 6px; padding: 0.5rem 0.75rem; max-width: 90%; font-size: 0.82rem; }}
+    .reasoning-header {{ cursor: pointer; user-select: none; display: flex; align-items: center; gap: 0.4rem; }}
+    .reasoning-preview {{ min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; font-size: 0.78rem; }}
+    .reasoning-output {{ background: var(--pengy-code-bg); border-radius: 4px; padding: 0.5rem 0.6rem; margin-top: 0.4rem; margin-bottom: 0; max-height: 250px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; font-size: 0.78rem; color: var(--pengy-code-fg); }}
+    .live-tail {{ white-space: pre-wrap; }}
     /* ── Jump to bottom ──────────────────────────────────────── */
     #jumpBottomBtn {{
       position: absolute;
@@ -3600,6 +3707,7 @@ let pendingToolCallId = null;
 let pendingQuestionId = null;
 let pendingQuestions = [];
 let thinkingEl = null;
+let liveStream = null;
 let confirmModal, sudoModal, renameModal, questionModal, tasksModal;
 let tasksCache = [];
 let selectedTask = null;
@@ -4387,8 +4495,35 @@ function openSSE() {{
 
 function handleEvent(data) {{
   switch (data.type) {{
+    case 'reasoning_delta': {{
+      hideThinking();
+      const live = ensureLiveStream();
+      live.reasoning.hidden = false;
+      live.reasoningBody.textContent += data.text || '';
+      updateLiveScroll();
+      break;
+    }}
+    case 'delta': {{
+      // State-based: the committed-block HTML (when it changed) and the whole
+      // in-progress tail. A reconnect landing on any delta rebuilds the bubble.
+      hideThinking();
+      const live = ensureLiveStream();
+      if (data.html !== undefined) live.committed.innerHTML = data.html;
+      live.tail.textContent = data.tail || '';
+      if (data.html || (data.tail || '').trim()) live.reasoning.hidden = true;
+      updateLiveScroll();
+      break;
+    }}
+    case 'stream_reset': {{
+      clearLiveStream();
+      hideThinking();
+      showThinking();
+      appendRecoveryNotice(data.message || 'Connection dropped mid-reply — retrying once.');
+      break;
+    }}
     case 'tool_request':
       hideThinking();
+      clearLiveStream();
       // Intermediate rounds carry the running turn usage: advance the badge
       // now instead of waiting for final_response.
       if (data.cumulative_usage) updateCumulativeTokens(data.cumulative_usage);
@@ -4427,6 +4562,7 @@ function handleEvent(data) {{
       break;
     case 'final_response':
       hideThinking();
+      clearLiveStream();
       appendAssistantMessage(data.html, data.usage);
       updateCumulativeTokens(data.cumulative_usage);
       eventSource.close(); eventSource = null;
@@ -4449,7 +4585,9 @@ function handleEvent(data) {{
       break;
     case 'assistant_message':
       // Mid-turn narration that arrives before the tool calls it precedes.
+      // The live bubble was this same text streaming; replace it.
       hideThinking();
+      clearLiveStream();
       appendAssistantMessage(data.html, null);
       showThinking();
       break;
@@ -4463,6 +4601,7 @@ function handleEvent(data) {{
       break;
     case 'error':
       hideThinking();
+      clearLiveStream();
       if (data.message === 'No active task') {{
         if (eventSource) {{ eventSource.close(); eventSource = null; }}
         if (isProcessing) {{
@@ -4537,6 +4676,46 @@ function updateToolResult(data) {{
     }}
   }}
   if (pinned) scrollToBottom(); else updateJumpBtn();
+}}
+
+// Live streaming bubble: committed markdown html + plain growing tail, and a
+// dim reasoning card while there is no answer text yet. The server sends the
+// settled-block html only when it changed; the tail is the whole in-progress
+// block, so any single delta event rebuilds the bubble.
+function ensureLiveStream() {{
+  if (liveStream) return liveStream;
+  const el = document.createElement('div');
+  el.className = 'msg-assistant';
+  el.innerHTML = `
+    <div class="bubble-assistant">
+      <div class="reasoning-card mb-1 live-reasoning" hidden>
+        <div class="reasoning-header">
+          <i class="bi bi-lightbulb text-info" style="font-size:.8rem"></i>
+          <span class="fw-semibold">Reasoning</span>
+        </div>
+        <pre class="reasoning-output"></pre>
+      </div>
+      <div class="markdown-body">
+        <div class="live-committed"></div><div class="live-tail"></div>
+      </div>
+    </div>`;
+  appendToArea(el);
+  liveStream = {{
+    el,
+    committed: el.querySelector('.live-committed'),
+    tail: el.querySelector('.live-tail'),
+    reasoning: el.querySelector('.live-reasoning'),
+    reasoningBody: el.querySelector('.live-reasoning .reasoning-output'),
+  }};
+  return liveStream;
+}}
+
+function clearLiveStream() {{
+  if (liveStream) {{ liveStream.el.remove(); liveStream = null; }}
+}}
+
+function updateLiveScroll() {{
+  if (isNearBottom()) scrollToBottom(); else updateJumpBtn();
 }}
 
 function appendAssistantMessage(html, usage) {{

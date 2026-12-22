@@ -27,7 +27,7 @@ ChatWorker::~ChatWorker() {
 void ChatWorker::start(const QString& baseUrl, const QString& apiKey,
                        const QString& model, const QJsonArray& messages,
                        const QString& toolConfirmation, const QString& reasoningEffort,
-                       bool preserveReasoning) {
+                       bool preserveReasoning, bool stream) {
     m_baseUrl = baseUrl;
     m_apiKey = apiKey;
     m_model = model;
@@ -35,6 +35,7 @@ void ChatWorker::start(const QString& baseUrl, const QString& apiKey,
     m_toolConfirmation = toolConfirmation;
     m_reasoningEffort = reasoningEffort;
     m_preserveReasoning = preserveReasoning;
+    m_stream = stream;
     m_cancelled = false;
     m_confirmState.status = 0;
     m_questionState.status = 0;
@@ -109,7 +110,7 @@ void ChatWorker::run() {
 
     bool ok = pengy_llm_chat_run(
         baseUrl.constData(), apiKey.constData(), model.constData(),
-        msgs.constData(), tc.constData(), re.constData(), m_preserveReasoning,
+        msgs.constData(), tc.constData(), re.constData(), m_preserveReasoning, m_stream,
         &m_confirmState, &m_sudoState, &m_questionState,
         callback, this, m_run
     );

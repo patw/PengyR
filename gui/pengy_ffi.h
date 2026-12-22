@@ -89,6 +89,7 @@ extern "C" {
         const char* tool_confirmation,
         const char* reasoning_effort,
         bool preserve_reasoning,
+        bool stream,
         ConfirmState* confirm_state,
         SudoState* sudo_state,
         QuestionState* question_state,

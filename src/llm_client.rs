@@ -287,6 +287,8 @@ pub const MAX_EMPTY_RETRIES: u32 = 1;
 /// `kind` for a turn that ended with no answer: the endpoint answered 200 and
 /// produced nothing usable. Frontends draw it as an error, never as a reply.
 pub const ERROR_KIND_EMPTY: &str = "empty";
+/// The stream dropped mid-reply (and its one retry dropped too); nothing partial was saved.
+pub const ERROR_KIND_STREAM_INTERRUPTED: &str = "stream_interrupted";
 
 /// A 200 that carries no choices at all.
 pub fn no_choices_help() -> String {
@@ -640,6 +642,17 @@ pub enum LlmEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
     },
+    /// Live answer text while a streamed reply is being read. A view event:
+    /// never persisted, never sent back to the provider (see `stream_markdown`).
+    #[serde(rename = "delta")]
+    Delta { text: String },
+    /// Live thinking while a streamed reply is being read (view event).
+    #[serde(rename = "reasoning_delta")]
+    ReasoningDelta { text: String },
+    /// A mid-reply stream drop: the partial answer was discarded before the
+    /// one retry. Frontends clear their live bubble and show `message`.
+    #[serde(rename = "stream_reset")]
+    StreamReset { message: String },
     /// A turn that failed for a reason the user has to act on.
     ///
     /// Deliberately *not* a [`LlmEvent::FinalResponse`]: this text is Pengy's or
@@ -1036,6 +1049,216 @@ fn format_question_answers(questions: &serde_json::Value, answers: &[String]) ->
     lines.join("\n")
 }
 
+
+/// Coalescing bounds for streamed view events (same as the Python edition).
+const STREAM_FLUSH_CHARS: usize = 64;
+const STREAM_FLUSH_SECS: f64 = 0.05;
+pub const STREAM_RESET_MESSAGE: &str =
+    "Connection dropped mid-reply — partial answer discarded, retrying once.";
+
+/// Read an SSE chat-completion stream into the ordinary completion JSON body.
+///
+/// Emits coalesced `Delta` / `ReasoningDelta` view events as text arrives and
+/// returns the reassembled completion (content, reasoning fields, tool-call
+/// fragments keyed by index, finish_reason, usage). `Err((emitted, detail))`
+/// means the stream broke; `emitted` says whether any delta had been shown.
+async fn read_stream(
+    resp: &mut reqwest::Response,
+    event_tx: &mpsc::UnboundedSender<LlmEvent>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<serde_json::Value, (bool, String)> {
+    fn drain(pending: &mut Vec<(&'static str, String)>) -> Vec<LlmEvent> {
+        let mut runs: Vec<(&'static str, String)> = Vec::new();
+        for (kind, chunk) in pending.drain(..) {
+            if let Some((k, t)) = runs.last_mut() {
+                if *k == kind {
+                    t.push_str(&chunk);
+                    continue;
+                }
+            }
+            runs.push((kind, chunk));
+        }
+        runs.into_iter()
+            .map(|(k, t)| {
+                if k == "reasoning" {
+                    LlmEvent::ReasoningDelta { text: t }
+                } else {
+                    LlmEvent::Delta { text: t }
+                }
+            })
+            .collect()
+    }
+
+    let mut raw = String::new();
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut reasoning_details: Option<serde_json::Value> = None;
+    // index -> (id, type, name, arguments)
+    let mut tool_calls: std::collections::BTreeMap<u64, (String, String, String, String)> =
+        Default::default();
+    let mut finish_reason = String::new();
+    let mut usage: Option<serde_json::Value> = None;
+    let mut completion_id = String::new();
+    let mut completion_model = String::new();
+    let mut completion_created: i64 = 0;
+    let mut pending: Vec<(&'static str, String)> = Vec::new();
+    let mut pending_chars = 0usize;
+    let mut last_flush = std::time::Instant::now();
+    let mut emitted = false;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err((emitted, "cancelled".to_string()));
+        }
+        let chunk = match resp.chunk().await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            Err(e) => return Err((emitted, transport_detail(&e))),
+        };
+        raw.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(idx) = raw.find("\n\n") {
+            let block: String = raw[..idx].to_string();
+            raw.drain(..idx + 2);
+            let mut data = String::new();
+            for line in block.lines() {
+                if let Some(rest) = line.strip_prefix("data:") {
+                    let rest = rest.strip_prefix(' ').unwrap_or(rest);
+                    if !data.is_empty() {
+                        data.push('\n');
+                    }
+                    data.push_str(rest);
+                }
+            }
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            let v: serde_json::Value = match serde_json::from_str(data) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if completion_id.is_empty() {
+                completion_id = v["id"].as_str().unwrap_or("").to_string();
+                completion_model = v["model"].as_str().unwrap_or("").to_string();
+                completion_created = v["created"].as_i64().unwrap_or(0);
+            }
+            if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
+                usage = Some(u.clone());
+            }
+            if let Some(choice) = v["choices"].as_array().and_then(|a| a.first()) {
+                if let Some(fr) = choice["finish_reason"].as_str() {
+                    if !fr.is_empty() {
+                        finish_reason = fr.to_string();
+                    }
+                }
+                let delta = &choice["delta"];
+                if let Some(rc) = delta["reasoning_content"].as_str().filter(|s| !s.is_empty()) {
+                    reasoning.push_str(rc);
+                    pending.push(("reasoning", rc.to_string()));
+                    pending_chars += rc.chars().count();
+                }
+                if let Some(rd) = delta.get("reasoning_details").filter(|x| !x.is_null()) {
+                    reasoning_details = Some(
+                        match (reasoning_details.take(), rd.clone()) {
+                            (Some(serde_json::Value::Array(mut a)), serde_json::Value::Array(b)) => {
+                                a.extend(b);
+                                serde_json::Value::Array(a)
+                            }
+                            (_, new) => new,
+                        },
+                    );
+                }
+                if let Some(t) = delta["content"].as_str().filter(|s| !s.is_empty()) {
+                    content.push_str(t);
+                    pending.push(("delta", t.to_string()));
+                    pending_chars += t.chars().count();
+                }
+                if let Some(tcs) = delta["tool_calls"].as_array() {
+                    for tc in tcs {
+                        let idx = tc["index"].as_u64().unwrap_or(0);
+                        let entry = tool_calls.entry(idx).or_default();
+                        if entry.0.is_empty() {
+                            if let Some(id) = tc["id"].as_str() {
+                                entry.0 = id.to_string();
+                            }
+                        }
+                        if let Some(ty) = tc["type"].as_str() {
+                            entry.1 = ty.to_string();
+                        }
+                        if let Some(f) = tc.get("function") {
+                            if let Some(name) = f["name"].as_str() {
+                                entry.2.push_str(name);
+                            }
+                            if let Some(a) = f["arguments"].as_str() {
+                                entry.3.push_str(a);
+                            }
+                        }
+                    }
+                }
+            }
+            if !pending.is_empty()
+                && (pending_chars >= STREAM_FLUSH_CHARS
+                    || last_flush.elapsed().as_secs_f64() >= STREAM_FLUSH_SECS)
+            {
+                for ev in drain(&mut pending) {
+                    let _ = event_tx.send(ev);
+                }
+                pending_chars = 0;
+                last_flush = std::time::Instant::now();
+                emitted = true;
+            }
+        }
+    }
+    if !pending.is_empty() {
+        for ev in drain(&mut pending) {
+            let _ = event_tx.send(ev);
+        }
+    }
+
+    let mut message = serde_json::Map::new();
+    message.insert("role".into(), serde_json::json!("assistant"));
+    message.insert(
+        "content".into(),
+        if content.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(content)
+        },
+    );
+    if !reasoning.is_empty() {
+        message.insert("reasoning_content".into(), serde_json::json!(reasoning));
+    }
+    if let Some(rd) = reasoning_details {
+        message.insert("reasoning_details".into(), rd);
+    }
+    if !tool_calls.is_empty() {
+        let calls: Vec<serde_json::Value> = tool_calls
+            .values()
+            .enumerate()
+            .map(|(i, (id, ty, name, args))| {
+                serde_json::json!({
+                    "id": if id.is_empty() { format!("call_{i}") } else { id.clone() },
+                    "type": if ty.is_empty() { "function" } else { ty.as_str() },
+                    "function": { "name": name, "arguments": args },
+                })
+            })
+            .collect();
+        message.insert("tool_calls".into(), serde_json::Value::Array(calls));
+    }
+    Ok(serde_json::json!({
+        "id": if completion_id.is_empty() { "stream" } else { completion_id.as_str() },
+        "object": "chat.completion",
+        "created": completion_created,
+        "model": completion_model,
+        "choices": [{
+            "index": 0,
+            "finish_reason": if finish_reason.is_empty() { "stop" } else { finish_reason.as_str() },
+            "message": serde_json::Value::Object(message),
+        }],
+        "usage": usage,
+    }))
+}
+
 pub async fn chat(
     base_url: &str,
     api_key: &str,
@@ -1050,6 +1273,10 @@ pub async fn chat(
     // setting: render `[YYYY-MM-DD HH:MM:SS] ` from stored `ts` onto tool
     // (and optionally user) messages in the provider view.
     timestamps_in_provider_view: &str,
+    // Stream the completion (SSE) and emit `delta` / `reasoning_delta` view
+    // events while it arrives. The assembled body is the ordinary completion
+    // shape, so everything downstream is unchanged.
+    stream: bool,
     event_tx: mpsc::UnboundedSender<LlmEvent>,
     mut confirm_rx: mpsc::UnboundedReceiver<Confirmation>,
     cancel: Arc<AtomicBool>,
@@ -1161,6 +1388,10 @@ pub async fn chat(
         }
         if recovery.options.output_limit > 0 { payload[&recovery.options.output_parameter] = serde_json::json!(recovery.options.output_limit); }
         if thinking_disabled { apply_thinking_off(&mut payload, &thinking_off); }
+        if stream {
+            payload["stream"] = serde_json::json!(true);
+            payload["stream_options"] = serde_json::json!({"include_usage": true});
+        }
 
         // ── API call with 429 / 529 exponential backoff ──────────
         let (body_text, request_started) = {
@@ -1169,6 +1400,8 @@ pub async fn chat(
             let mut success: Option<(String, std::time::Instant)> = None;
             let mut rate_retries = 0;
             let mut transient_retries = 0u32;
+            // A mid-reply stream drop gets exactly one fresh retry.
+            let mut mid_stream_retry_used = false;
             // The provider answer that started this retry chain.  Reported when a
             // retry itself fails with nothing more informative, so the retries
             // never change what the user is told about the failure they care
@@ -1209,14 +1442,44 @@ pub async fn chat(
                     .send()
                     .await
                 {
-                    Ok(r) => {
+                    Ok(mut r) => {
                         let status = r.status();
                         if status.is_success() {
                             // The endpoint is reachable and speaks our protocol.
                             // From here on, a connection failure means it went
                             // away mid-work, which is worth retrying.
                             mark_endpoint_answered(base_url);
-                            let body_text = r.text().await.unwrap_or_default();
+                            let body_text = if stream {
+                                match read_stream(&mut r, &event_tx, &cancel).await {
+                                    Ok(value) => value.to_string(),
+                                    Err((emitted, detail)) => {
+                                        // A failure before anything was shown is an
+                                        // ordinary failure; after deltas were shown
+                                        // the partial answer is discarded with a
+                                        // stream_reset before the one retry.
+                                        if emitted {
+                                            let _ = event_tx.send(LlmEvent::StreamReset {
+                                                message: STREAM_RESET_MESSAGE.into(),
+                                            });
+                                        }
+                                        if !mid_stream_retry_used {
+                                            mid_stream_retry_used = true;
+                                            continue;
+                                        }
+                                        emit_turn_error_kind(
+                                            &event_tx,
+                                            ERROR_KIND_STREAM_INTERRUPTED,
+                                            format!(
+                                                "The connection dropped mid-reply and the retry dropped too; the partial answer was not saved. ({detail})"
+                                            ),
+                                            base_url,
+                                        );
+                                        return;
+                                    }
+                                }
+                            } else {
+                                r.text().await.unwrap_or_default()
+                            };
                             let parsed: serde_json::Value =
                                 serde_json::from_str(&body_text).unwrap_or(serde_json::json!({}));
                             if parsed["choices"].as_array().and_then(|a| a.first()).is_none() {
@@ -1252,6 +1515,17 @@ pub async fn chat(
                             serde_json::from_str(&body_text).unwrap_or(serde_json::json!({}));
                         last_status = Some(status);
                         last_body = Some(body.clone());
+                        if stream
+                            && code == 400
+                            && payload.get("stream_options").is_some()
+                            && body_text.to_lowercase().contains("stream_options")
+                        {
+                            // An endpoint that rejects stream_options still streams.
+                            if let Some(obj) = payload.as_object_mut() {
+                                obj.remove("stream_options");
+                            }
+                            continue;
+                        }
                         // ── Graceful handling: model doesn't support images ──
                         let detail = body["error"]["message"]
                             .as_str()
@@ -2791,6 +3065,7 @@ mod loop_tests {
                 300,
                 4,
                 "off",
+                false,
                 event_tx,
                 confirm_rx,
                 cancel,
@@ -4381,7 +4656,7 @@ mod loop_tests {
         let base2 = base.clone();
         let handle = tokio::spawn(async move {
             chat(&base2, "test-key", "stub-model", vec![user_msg("read it")],
-                 ToolConfirmation::All, "", false, 300, 4, "tools",
+                 ToolConfirmation::All, "", false, 300, 4, "tools", false,
                  event_tx, confirm_rx, cancel, ctx).await;
         });
 

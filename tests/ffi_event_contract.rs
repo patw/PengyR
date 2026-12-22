@@ -83,6 +83,7 @@ fn run_turn_with_mode(base_url: &str, tc_mode: &str) -> Vec<String> {
         tc.as_ptr(),
         effort.as_ptr(),
         false,
+        false, // batch transport: this stub serves plain JSON
         std::ptr::null_mut(), // confirm state: nothing to confirm
         std::ptr::null_mut(), // sudo state
         std::ptr::null_mut(), // question state

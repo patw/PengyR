@@ -854,6 +854,11 @@ impl PengyCli {
         let pr = self.config.preserve_reasoning;
         let lt = self.config.llm_timeout;
         let ts_mode = self.config.timestamps_in_provider_view.clone();
+        // Streaming is a pretty-terminal feature; machine-readable modes and
+        // piped runs stay batched.
+        let stream = self.config.stream
+            && self.output_mode == "pretty"
+            && std::io::stdout().is_terminal();
         let cancel2 = cancel.clone();
         let ctx_for_task = self.tool_ctx.clone();
         *ctx_for_task.recovery.lock().unwrap() = pengy_core::context_recovery::Options::configured(&self.config, if self.no_save { "" } else { &chat.id });
@@ -872,6 +877,7 @@ impl PengyCli {
                 lt,
                 config::load_config().attachment_context_keep_turns,
                 &ts_mode,
+                stream,
                 event_tx,
                 confirm_rx,
                 cancel2,
@@ -886,6 +892,10 @@ impl PengyCli {
         let mut expecting_api = true;
         let aborted = false;
         let mut interrupted = 0;
+        // Live streaming region state (pretty TTY only).
+        let mut stream_text = String::new();
+        let mut stream_reasoning = String::new();
+        let mut stream_live = false;
 
         loop {
             let Some(next) = self.next_event(&mut event_rx) else {
@@ -893,10 +903,37 @@ impl PengyCli {
                 break;
             };
             match next {
+                Some(LlmEvent::ReasoningDelta { text }) => {
+                    if stream {
+                        if expecting_api {
+                            eprint!("\r{}\r", " ".repeat(40));
+                            expecting_api = false;
+                        }
+                        stream_reasoning.push_str(&text);
+                        paint_live_stream(&stream_reasoning, &stream_text, &mut stream_live);
+                    }
+                }
+                Some(LlmEvent::Delta { text }) => {
+                    if stream {
+                        if expecting_api {
+                            eprint!("\r{}\r", " ".repeat(40));
+                            expecting_api = false;
+                        }
+                        stream_text.push_str(&text);
+                        paint_live_stream(&stream_reasoning, &stream_text, &mut stream_live);
+                    }
+                }
+                Some(LlmEvent::StreamReset { message }) => {
+                    if stream {
+                        finish_live_stream(&mut stream_live, &mut stream_text, &mut stream_reasoning);
+                        eprintln!("{}{}{}", YELLOW, message, RESET);
+                    }
+                }
                 Some(LlmEvent::AssistantToolCalls { message }) => {
                     if expecting_api {
                         eprint!("\r{}\r", " ".repeat(40));
                     }
+                    finish_live_stream(&mut stream_live, &mut stream_text, &mut stream_reasoning);
                     expecting_api = false;
                     self.yolo_this_turn = false;
                     if let Some(text) = message.content.as_ref().and_then(|c| c.as_str()) {
@@ -1169,6 +1206,7 @@ impl PengyCli {
                     if expecting_api {
                         eprint!("\r{}\r", " ".repeat(40));
                     }
+                    finish_live_stream(&mut stream_live, &mut stream_text, &mut stream_reasoning);
                     let totals =
                         chat_manager::add_usage(self.current_chat.as_mut().unwrap(), &usage);
                     self.render_final(&content, &usage, &totals);
@@ -3332,6 +3370,49 @@ fn chrono_now() -> String {
 }
 
 // ── Markdown-to-terminal renderer ───────────────────────────────────
+
+/// Redraw the live streaming region in place.
+///
+/// The cursor is saved once at the start of the reply region; each redraw
+/// restores it and clears to the end of the screen, so the region can grow
+/// without line accounting (and without touching what scrolled above it).
+/// Settled markdown blocks render through the terminal markdown renderer;
+/// the growing tail prints as plain text (the settled-block rule keeps a
+/// half-typed construct from being shown formatted).
+fn paint_live_stream(reasoning: &str, text: &str, live: &mut bool) {
+    if !*live {
+        print!("\x1b[s");
+        *live = true;
+    }
+    print!("\x1b[u\x1b[J");
+    if !reasoning.is_empty() && text.is_empty() {
+        print!("{}{}{}\n", DIM, reasoning, RESET);
+    }
+    if !text.is_empty() {
+        let cut = pengy_core::stream_markdown::stream_markdown_prefix(text);
+        if cut > 0 {
+            let rendered = render_markdown_terminal(&text[..cut]);
+            print!("{}", rendered);
+            if !rendered.ends_with('\n') {
+                println!();
+            }
+        }
+        print!("{}", &text[cut..]);
+    }
+    let _ = io::stdout().flush();
+}
+
+/// Erase the live region and forget its text (the caller re-renders finished
+/// output itself — the final box, the preamble box — or prints a notice).
+fn finish_live_stream(live: &mut bool, text: &mut String, reasoning: &mut String) {
+    if *live {
+        print!("\x1b[u\x1b[J");
+        let _ = io::stdout().flush();
+        *live = false;
+    }
+    text.clear();
+    reasoning.clear();
+}
 
 fn render_markdown_terminal(text: &str) -> String {
     let mut out = String::new();
