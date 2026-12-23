@@ -148,8 +148,9 @@ const RETRYABLE_STATUSES: &[u16] = &[429, 529];
 // ── Provider / transport timeouts ─────────────────────────────────
 // A timeout usually means "the endpoint was busy", not "the request was wrong",
 // so it gets a retry budget of its own.  The budget is deliberately smaller than
-// MAX_RETRIES: this request is non-streaming, so the configured timeout is total
-// wall clock per attempt, and five retries at the 300 s default would hang a turn
+// MAX_RETRIES: in batch mode the configured timeout is total wall clock per
+// attempt (under streaming it bounds the silence between chunks), so five
+// retries at the 300 s default would hang a turn
 // for ~25 minutes before the user saw the timeout message.  Cancel is polled
 // during every backoff sleep.
 pub const MAX_TIMEOUT_RETRIES: u32 = 3;
@@ -525,6 +526,91 @@ async fn pause_after_transient(
         attempt: attempt + 1,
     });
     true
+}
+
+/// What the caller of [`handle_transport_failure`] should do next.
+enum TransportAction {
+    /// The announced backoff is over; re-send the request.
+    Retry,
+    /// The turn is over (a final error event has been emitted).
+    Stop,
+}
+
+/// The shared transport-failure ladder for one attempt.
+///
+/// One place handles a failed `send()` and a stream that broke *before* any
+/// delta was shown — the same ordinary transport failure in both cases (the
+/// Python edition re-raises the pre-delta failure to its retry loop for the
+/// same reason).  Timeouts get the smaller timeout budget; other connection
+/// failures are retried only once this endpoint has answered in this session.
+/// Emits the final error itself and returns [`TransportAction::Stop`] when the
+/// budget is spent.
+#[allow(clippy::too_many_arguments)]
+async fn handle_transport_failure(
+    e: &reqwest::Error,
+    transient_retries: &mut u32,
+    retry_chain_started: &mut Option<std::time::Instant>,
+    chain_timeout: &mut bool,
+    chain_error: &Option<(reqwest::StatusCode, serde_json::Value)>,
+    event_tx: &mpsc::UnboundedSender<LlmEvent>,
+    cancel: &Arc<AtomicBool>,
+    base_url: &str,
+) -> TransportAction {
+    if e.is_timeout() && *transient_retries < MAX_TIMEOUT_RETRIES
+        && retry_chain_open(retry_chain_started, RETRY_CHAIN_GRACE)
+    {
+        // Our own deadline elapsed with no answer at all -- the failure a
+        // retry actually fixes: a busy or single-slot endpoint usually answers
+        // on the next attempt.  Once the budget is spent the user gets the
+        // ordinary "timed out" message, unchanged.
+        *chain_timeout = true;
+        let keep_going = pause_after_transient(
+            *transient_retries, MAX_TIMEOUT_RETRIES, "timeout",
+            0, "Request timed out",
+            &reqwest::header::HeaderMap::new(), event_tx, cancel.as_ref()).await;
+        *transient_retries += 1;
+        return if keep_going { TransportAction::Retry } else { TransportAction::Stop };
+    }
+    if !e.is_timeout() && endpoint_has_answered(base_url)
+        && *transient_retries < MAX_UNREACHABLE_RETRIES
+        && retry_chain_open(retry_chain_started, RETRY_CHAIN_GRACE)
+    {
+        // Refused / DNS / TLS *after* this endpoint answered: a restart or a
+        // dropped route, not a bad URL.  These failures are instant, so the
+        // retries cost seconds.  First contact still fails fast, because that
+        // is the case the "is your server running?" help is for.
+        let keep_going = pause_after_transient(
+            *transient_retries, MAX_UNREACHABLE_RETRIES, "unreachable",
+            0, &transport_detail(e),
+            &reqwest::header::HeaderMap::new(), event_tx, cancel.as_ref()).await;
+        *transient_retries += 1;
+        return if keep_going { TransportAction::Retry } else { TransportAction::Stop };
+    }
+    if *chain_timeout && !e.is_timeout() {
+        // We were retrying a timeout; the retry hit something else.  Report
+        // the timeout -- that is the failure the user is waiting on, and the
+        // one the retries were for.
+        let _ = event_tx.send(LlmEvent::Error {
+            kind: ERROR_KIND_ERROR.into(),
+            message: unreachable_help(base_url, "timed out"),
+        });
+        return TransportAction::Stop;
+    }
+    if let Some((status, body)) = chain_error {
+        // The chain started with a provider answer; report that, not the
+        // transport failure of a retry.
+        let body_text = serde_json::to_string(body).unwrap_or_default();
+        let detail = body["error"]["message"].as_str()
+            .or_else(|| body["error"].as_str())
+            .or_else(|| body["message"].as_str())
+            .unwrap_or(body_text.as_str());
+        emit_turn_error(event_tx, Some(status.as_u16()),
+                        format!("API error (HTTP {status}): {detail}"),
+                        base_url);
+        return TransportAction::Stop;
+    }
+    emit_unreachable_error(event_tx, e, base_url);
+    TransportAction::Stop
 }
 
 fn extract_retry_after(headers: &reqwest::header::HeaderMap) -> Option<f64> {
@@ -1063,17 +1149,29 @@ const STREAM_FLUSH_SECS: f64 = 0.05;
 pub const STREAM_RESET_MESSAGE: &str =
     "Connection dropped mid-reply — partial answer discarded, retrying once.";
 
+/// Why a stream read stopped before the completion was assembled.
+enum StreamReadError {
+    /// Stop was pressed: the turn ends quietly (no event, no retry).
+    Cancelled,
+    /// The connection broke (a read timeout, a reset, or a chunked body that
+    /// never finished). `emitted` says whether a delta had already been shown:
+    /// before the first delta this is an ordinary transport failure and the
+    /// retry ladder handles it exactly like a failed `send()`; after one, the
+    /// partial answer is discarded (`stream_reset`) and retried once.
+    Transport { emitted: bool, error: reqwest::Error, detail: String },
+}
+
 /// Read an SSE chat-completion stream into the ordinary completion JSON body.
 ///
 /// Emits coalesced `Delta` / `ReasoningDelta` view events as text arrives and
 /// returns the reassembled completion (content, reasoning fields, tool-call
-/// fragments keyed by index, finish_reason, usage). `Err((emitted, detail))`
+/// fragments keyed by index, finish_reason, usage). `Err(StreamReadError)`
 /// means the stream broke; `emitted` says whether any delta had been shown.
 async fn read_stream(
     resp: &mut reqwest::Response,
     event_tx: &mpsc::UnboundedSender<LlmEvent>,
     cancel: &Arc<AtomicBool>,
-) -> Result<serde_json::Value, (bool, String)> {
+) -> Result<serde_json::Value, StreamReadError> {
     fn drain(pending: &mut Vec<(&'static str, String)>) -> Vec<LlmEvent> {
         let mut runs: Vec<(&'static str, String)> = Vec::new();
         for (kind, chunk) in pending.drain(..) {
@@ -1115,12 +1213,15 @@ async fn read_stream(
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err((emitted, "cancelled".to_string()));
+            return Err(StreamReadError::Cancelled);
         }
         let chunk = match resp.chunk().await {
             Ok(Some(bytes)) => bytes,
             Ok(None) => break,
-            Err(e) => return Err((emitted, transport_detail(&e))),
+            Err(e) => {
+                let detail = transport_detail(&e);
+                return Err(StreamReadError::Transport { emitted, error: e, detail });
+            }
         };
         raw.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(idx) = raw.find("\n\n") {
@@ -1289,8 +1390,17 @@ pub async fn chat(
     cancel: Arc<AtomicBool>,
     tool_ctx: Arc<tools::ToolContext>,
 ) {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(llm_timeout))
+    // Timeout semantics are per transport (Pengy spec, "Request shape"):
+    // `llm_timeout` is total wall clock per attempt for a batch request, and
+    // the longest silence between chunks for a streamed one.  `timeout()` is a
+    // TOTAL deadline through the response body (a long stream would be cut off
+    // at the limit however steadily it arrived), so a streamed turn instead
+    // bounds each read with `read_timeout()` (resets on every read) and the
+    // connect phase with `connect_timeout()`.  Same rule as the Python
+    // edition (httpx read timeout) and PengyCPP (Qt transfer timeout).
+    let timeout = std::time::Duration::from_secs(llm_timeout);
+    let builder = reqwest::Client::builder().connect_timeout(timeout);
+    let client = (if stream { builder.read_timeout(timeout) } else { builder.timeout(timeout) })
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -1459,18 +1569,17 @@ pub async fn chat(
                             let body_text = if stream {
                                 match read_stream(&mut r, &event_tx, &cancel).await {
                                     Ok(value) => value.to_string(),
-                                    Err((emitted, detail)) => {
-                                        // A failure before anything was shown is an
-                                        // ordinary failure; after deltas were shown
-                                        // the partial answer is discarded with a
-                                        // stream_reset before the one retry.
-                                        if emitted {
+                                    Err(StreamReadError::Cancelled) => return,
+                                    Err(StreamReadError::Transport { emitted: true, detail, .. }) => {
+                                        // Deltas were shown: the partial answer is
+                                        // discarded with a stream_reset before the
+                                        // one fresh retry.  The second drop has
+                                        // no reset of its own -- only the error.
+                                        if !mid_stream_retry_used {
+                                            mid_stream_retry_used = true;
                                             let _ = event_tx.send(LlmEvent::StreamReset {
                                                 message: STREAM_RESET_MESSAGE.into(),
                                             });
-                                        }
-                                        if !mid_stream_retry_used {
-                                            mid_stream_retry_used = true;
                                             continue;
                                         }
                                         emit_turn_error_kind(
@@ -1482,6 +1591,21 @@ pub async fn chat(
                                             base_url,
                                         );
                                         return;
+                                    }
+                                    Err(StreamReadError::Transport { emitted: false, error, .. }) => {
+                                        // Nothing was shown, so this is an ordinary
+                                        // transport failure: the same retry ladder a
+                                        // failed send() gets (the Python edition
+                                        // re-raises it to its retry loop for the
+                                        // same reason). No stream_reset is emitted.
+                                        match handle_transport_failure(
+                                            &error, &mut transient_retries,
+                                            &mut retry_chain_started, &mut chain_timeout,
+                                            &chain_error, &event_tx, &cancel, base_url,
+                                        ).await {
+                                            TransportAction::Retry => continue,
+                                            TransportAction::Stop => return,
+                                        }
                                     }
                                 }
                             } else {
@@ -1673,69 +1797,13 @@ pub async fn chat(
                         }
                     }
                     Err(e) => {
-                        if e.is_timeout() && transient_retries < MAX_TIMEOUT_RETRIES
-                            && retry_chain_open(&mut retry_chain_started, RETRY_CHAIN_GRACE)
-                        {
-                            // Our own deadline elapsed with no answer at all --
-                            // the failure a retry actually fixes: a busy or
-                            // single-slot endpoint usually answers on the next
-                            // attempt.  Once the budget is spent the user gets
-                            // the ordinary "timed out" message, unchanged.
-                            chain_timeout = true;
-                            let keep_going = pause_after_transient(
-                                transient_retries, MAX_TIMEOUT_RETRIES, "timeout",
-                                0, "Request timed out",
-                                &reqwest::header::HeaderMap::new(), &event_tx, &cancel).await;
-                            transient_retries += 1;
-                            if !keep_going {
-                                return;
-                            }
-                            continue;
+                        match handle_transport_failure(
+                            &e, &mut transient_retries, &mut retry_chain_started,
+                            &mut chain_timeout, &chain_error, &event_tx, &cancel, base_url,
+                        ).await {
+                            TransportAction::Retry => continue,
+                            TransportAction::Stop => return,
                         }
-                        if !e.is_timeout() && endpoint_has_answered(base_url)
-                            && transient_retries < MAX_UNREACHABLE_RETRIES
-                            && retry_chain_open(&mut retry_chain_started, RETRY_CHAIN_GRACE)
-                        {
-                            // Refused / DNS / TLS *after* this endpoint answered:
-                            // a restart or a dropped route, not a bad URL.  These
-                            // failures are instant, so the retries cost seconds.
-                            // First contact still fails fast, because that is the
-                            // case the "is your server running?" help is for.
-                            let keep_going = pause_after_transient(
-                                transient_retries, MAX_UNREACHABLE_RETRIES, "unreachable",
-                                0, &transport_detail(&e),
-                                &reqwest::header::HeaderMap::new(), &event_tx, &cancel).await;
-                            transient_retries += 1;
-                            if !keep_going {
-                                return;
-                            }
-                            continue;
-                        }
-                        if chain_timeout && !e.is_timeout() {
-                            // We were retrying a timeout; the retry hit something
-                            // else.  Report the timeout -- that is the failure the
-                            // user is waiting on, and the one the retries were for.
-                            let _ = event_tx.send(LlmEvent::Error {
-                                kind: ERROR_KIND_ERROR.into(),
-                                message: unreachable_help(base_url, "timed out"),
-                            });
-                            return;
-                        }
-                        if let Some((status, body)) = &chain_error {
-                            // The chain started with a provider answer; report
-                            // that, not the transport failure of a retry.
-                            let body_text = serde_json::to_string(body).unwrap_or_default();
-                            let detail = body["error"]["message"].as_str()
-                                .or_else(|| body["error"].as_str())
-                                .or_else(|| body["message"].as_str())
-                                .unwrap_or(body_text.as_str());
-                            emit_turn_error(&event_tx, Some(status.as_u16()),
-                                            format!("API error (HTTP {status}): {detail}"),
-                                            base_url);
-                            return;
-                        }
-                        emit_unreachable_error(&event_tx, &e, base_url);
-                        return;
                     }
                 }
                 break; // non-retryable status or final attempt — handled below

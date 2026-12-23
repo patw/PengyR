@@ -633,7 +633,7 @@ Shared with Python Pengy and PengyCPP at `~/.config/pengy/`.
 | `theme_mode` | string | `"system"` | Theme for the desktop app and the web UI: `"system"`, `"light"`, or `"dark"` |
 | `theme_accent` | string | `"default"` | Desktop accent color (`default`/`blue`/`teal`/`green`/`orange`/`red`/`pink`/`purple`) |
 | `user_agent` | string | `PengyAgent/1.0` | User-Agent header for HTTP requests |
-| `llm_timeout` | int | `300` | HTTP timeout in seconds for each LLM API request |
+| `llm_timeout` | int | `300` | HTTP timeout in seconds for each LLM API request: total wall clock per attempt for a batch request, the longest silence between chunks for a streamed one (`reqwest` `timeout()` vs `read_timeout()`) |
 | `tool_timeout` | int | `300` | Timeout in seconds for tool execution (-1 = no timeout) |
 | `tool_output_max_chars` | int | `250000` | Tool output longer than this is snipped head+tail. 0 = no limit |
 | `download_max_mb` | int | `100` | Default maximum download size for `download_file` in MB. Per-call `max_size_mb` overrides it; `0` = no limit |
@@ -793,9 +793,14 @@ completion shape so the length/context checks, tool loop, retry policy and persi
 the batch code unchanged. `stream: false` restores batch requests exactly. Same contract as
 the Python edition (`pengy/core/llm_client.py::_stream_request`): coalesced 64-char / 0.05 s
 `delta` and `reasoning_delta` events; a post-delta drop emits `stream_reset` and retries
-once, a second drop raises the `stream_interrupted` error and nothing partial is saved; a
-pre-delta failure is retried invisibly; `stream_options.include_usage` (400 → retry once
-without it); tool-call fragments buffered until the stream ends. Frontends render settled
+once, a second drop raises the `stream_interrupted` error and nothing partial is saved (the
+second drop has no reset of its own — one `stream_reset` per turn); a pre-delta failure goes
+through the ordinary transport retry ladder (timeout/unreachable budgets, `retrying` notice,
+no reset), never the mid-stream path; `stream_options.include_usage` (400 → retry once
+without it); tool-call fragments buffered until the stream ends. `llm_timeout` follows the
+Python spec's rule per transport: total wall clock per attempt for batch, the longest
+silence between chunks when streaming (`read_timeout`, not a total deadline). Frontends
+render settled
 markdown blocks (`stream_markdown::stream_markdown_prefix`) as markdown and the growing tail
 as plain text; live reasoning shows in the reasoning card, expanded until answer text starts.
 
