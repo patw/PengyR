@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.18.2 — 2026-12-23
 
 - **Streaming parity with the Python edition: `llm_timeout` is the longest silence between chunks in a streamed turn, not a total deadline.** `reqwest::ClientBuilder::timeout()` is documented as a total request timeout through the response body ("applied from when the request starts connecting until the response body has finished"), so a long but steadily-arriving stream was cut off at `llm_timeout`, reset, retried and then reported `stream_interrupted` — while the Python edition (httpx read timeout) kept streaming. The client is now built per transport: batch keeps `.timeout(llm_timeout)` (total wall clock per attempt); stream uses `.read_timeout(llm_timeout)` (resets on every read) plus `.connect_timeout(llm_timeout)`. Same rule as Python (`spec.md`, "Request shape": "total wall clock per attempt in batch mode, the longest silence between chunks when streaming") and PengyCPP.
 
