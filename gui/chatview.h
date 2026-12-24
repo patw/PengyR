@@ -94,6 +94,8 @@ private slots:
 private:
     void render(bool force = false);
     void settle();
+    void settleNow();
+    int bottomValue() const;
     void scheduleSettle();
     void endDrag();
     void flushPendingScroll();
