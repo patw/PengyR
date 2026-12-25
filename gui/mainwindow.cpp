@@ -1219,7 +1219,9 @@ void MainWindow::onWorkerEvent(const QString& eventJson) {
         else session->streamPending += text;
         if (session->streamFlushScheduled) return;
         session->streamFlushScheduled = true;
-        QTimer::singleShot(120, this, [this, session]() { flushStream(session); });
+        QTimer::singleShot(120, this, [this, chatId]() {
+            if (TabSession* current = tabForChat(chatId)) flushStream(current);
+        });
         return;
     }
     if (type == "stream_reset") {
@@ -1382,8 +1384,8 @@ void MainWindow::flushStream(TabSession* session) {
 void MainWindow::handleFinalResponse(TabSession* session, const QJsonObject& response) {
     // The live bubble was view-only; the finished message below replaces it.
     endStream(session);
-    session->chatView->streamDiscard(false);
     QString content = response["content"].toString();
+    session->chatView->streamDiscard(content.isEmpty());
 
     // Accumulate into chat["usage"] rather than overwrite: LLM events report
     // usage per turn, and this label is more useful as "how much context has
