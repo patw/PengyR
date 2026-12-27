@@ -302,6 +302,21 @@ int main(int argc, char** argv) {
     requireContains(ordered, "<li>second</li>", "ordered list item second");
     requireContains(ordered, "</ol>", "ordered list closes");
 
+    // A blank line between items makes a list "loose"; it must not split
+    // into separate lists (each ordered list would restart at 1).
+    QString looseOrdered = view.testMarkdownToHtml("1. Red\n\n2. Green\n\n3. Blue");
+    requireEqual(QString::number(looseOrdered.count("<ol>")), "1", "loose ordered list is one <ol>");
+    requireEqual(QString::number(looseOrdered.count("<li>")), "3", "loose ordered list keeps all items");
+    requireContains(looseOrdered, "<li>Red</li>", "loose ordered item Red");
+    requireContains(looseOrdered, "<li>Green</li>", "loose ordered item Green");
+    requireContains(looseOrdered, "<li>Blue</li>", "loose ordered item Blue");
+    QString looseUnordered = view.testMarkdownToHtml("- Red\n\n- Green");
+    requireEqual(QString::number(looseUnordered.count("<ul>")), "1", "loose unordered list is one <ul>");
+    requireEqual(QString::number(looseUnordered.count("<li>")), "2", "loose unordered list keeps all items");
+    // Negative control: a following paragraph must still close the list.
+    QString afterLoose = view.testMarkdownToHtml("1. Red\n\n2. Green\n\nafter");
+    requireContains(afterLoose, "</ol>\n<p>after</p>", "paragraph after loose ordered list closes it");
+
     QString quote = view.testMarkdownToHtml("> quoted\n> continued");
     requireContains(quote, "<blockquote>", "blockquote opens");
     requireContains(quote, "quoted", "blockquote content");

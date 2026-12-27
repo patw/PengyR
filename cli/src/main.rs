@@ -504,6 +504,34 @@ fn main() {    // Durable attachment maintenance is exposed as a read-only repor
     }
 }
 
+/// One line typed at an `ask_user_question` prompt.
+#[derive(Debug, PartialEq)]
+enum QuestionInput {
+    Choice(usize),
+    FreeText(String),
+    Cancel,
+    Blank,
+    OutOfRange,
+}
+
+fn parse_question_input(line: &str, option_count: usize) -> QuestionInput {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return QuestionInput::Blank;
+    }
+    if trimmed.eq_ignore_ascii_case("c") {
+        return QuestionInput::Cancel;
+    }
+    if let Ok(n) = trimmed.parse::<usize>() {
+        if n >= 1 && n <= option_count {
+            return QuestionInput::Choice(n);
+        }
+        return QuestionInput::OutOfRange;
+    }
+    // Anything else is a free-text answer, like the web/GUI "Other".
+    QuestionInput::FreeText(trimmed.to_string())
+}
+
 struct PengyCli {
     config: Config,
     current_chat: Option<Chat>,
@@ -1101,38 +1129,59 @@ impl PengyCli {
                             eprintln!("  [{}] {label}  \x1b[2m— {desc}\x1b[0m", oi + 1);
                         }
                         eprintln!();
+                        if opts.is_empty() {
+                            eprintln!("\x1b[2m  Type your own answer, or 'c' to cancel.\x1b[0m");
+                        } else {
+                            eprintln!("\x1b[2m  Choose 1-{}, 'c' = cancel, or type your own answer.\x1b[0m", opts.len());
+                        }
                         // A prompt never consumes type-ahead: stop capturing (and drop
                         // a half-typed line) for as long as this form is being answered.
                         let was_capturing = typing::suspend();
-                        let choice = loop {
+                        let answer = loop {
                             let mut input = String::new();
                             if std::io::stdin().read_line(&mut input).unwrap_or(0) == 0 {
+                                cancelled = true;
                                 break None;
                             }
-                            let trimmed = input.trim();
-                            // Enter alone is not an answer: an empty line used to pick
-                            // option 1, which is how a stray keystroke answered a
-                            // question the model had asked.
-                            match trimmed.parse::<usize>() {
-                                Ok(n) if n >= 1 && n <= opts.len() => break Some(n),
-                                _ => eprintln!(
-                                    "\x1b[2m  Choose 1-{}, or press Ctrl-C to cancel.\x1b[0m",
-                                    opts.len()
-                                ),
+                            match parse_question_input(&input, opts.len()) {
+                                QuestionInput::Choice(n) => {
+                                    let label = opts
+                                        .get(n - 1)
+                                        .and_then(|opt| opt.get("label"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    break Some(label);
+                                }
+                                QuestionInput::FreeText(text) => break Some(text),
+                                QuestionInput::Cancel => {
+                                    eprintln!("\x1b[2m  Question cancelled.\x1b[0m");
+                                    cancelled = true;
+                                    break None;
+                                }
+                                QuestionInput::Blank => {
+                                    if opts.is_empty() {
+                                        eprintln!("\x1b[2m  Type your own answer, or 'c' to cancel.\x1b[0m");
+                                    } else {
+                                        eprintln!("\x1b[2m  Choose 1-{}, 'c' = cancel, or type your own answer.\x1b[0m", opts.len());
+                                    }
+                                }
+                                QuestionInput::OutOfRange => {
+                                    if opts.is_empty() {
+                                        eprintln!("\x1b[2m  Type your own answer, or 'c' to cancel.\x1b[0m");
+                                    } else {
+                                        eprintln!("\x1b[2m  Please enter a number between 1 and {}. Type your own answer, or 'c' to cancel.\x1b[0m", opts.len());
+                                    }
+                                }
                             }
                         };
                         typing::resume(was_capturing);
-                        let Some(choice) = choice else {
-                            cancelled = true;
+                        if cancelled {
                             break;
-                        };
-                        let answer = opts
-                            .get(choice.saturating_sub(1))
-                            .and_then(|opt| opt.get("label"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        answers.push(answer);
+                        }
+                        if let Some(answer) = answer {
+                            answers.push(answer);
+                        }
                     }
                     let _ = confirm_tx.send(Confirmation {
                         tool_call_id: tool_call_id.clone(),
@@ -3649,7 +3698,7 @@ fn find_double(chars: &[char], from: usize, ch: char) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{pad_to_width, render_markdown_terminal, sanitize_display, visual_width, wrap_line};
+    use super::{pad_to_width, parse_question_input, render_markdown_terminal, sanitize_display, visual_width, wrap_line, QuestionInput};
 
     #[test]
     fn strips_csi_color_codes() {
@@ -3911,5 +3960,25 @@ mod tests {
         assert!(!chat.id.is_empty());
         assert_eq!(chat.title, "New Chat");
         assert!(chat.messages.is_empty());
+    }
+
+    #[test]
+    fn question_input_accepts_numbers_free_text_and_cancel() {
+        assert_eq!(parse_question_input("1", 2), QuestionInput::Choice(1));
+        assert_eq!(parse_question_input(" 2\n", 2), QuestionInput::Choice(2));
+        assert_eq!(parse_question_input("3", 2), QuestionInput::OutOfRange);
+        assert_eq!(parse_question_input("0", 2), QuestionInput::OutOfRange);
+        assert_eq!(parse_question_input("", 2), QuestionInput::Blank);
+        assert_eq!(parse_question_input("  \n", 2), QuestionInput::Blank);
+        assert_eq!(parse_question_input("c", 2), QuestionInput::Cancel);
+        assert_eq!(parse_question_input("C\n", 2), QuestionInput::Cancel);
+        assert_eq!(
+            parse_question_input("  custom answer  ", 2),
+            QuestionInput::FreeText("custom answer".into())
+        );
+        assert_eq!(
+            parse_question_input("custom", 0),
+            QuestionInput::FreeText("custom".into())
+        );
     }
 }

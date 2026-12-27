@@ -28,6 +28,7 @@ use tempfile::TempDir;
 struct Stub {
     base_url: String,
     seen: Arc<Mutex<Vec<String>>>,
+    tool_seen: Arc<Mutex<Vec<String>>>,
 }
 
 fn spawn_stub(plan: Vec<(u64, String)>) -> Stub {
@@ -35,12 +36,15 @@ fn spawn_stub(plan: Vec<(u64, String)>) -> Stub {
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let record = seen.clone();
+    let tool_seen = Arc::new(Mutex::new(Vec::new()));
+    let record_tool = tool_seen.clone();
     let plan = Arc::new(Mutex::new(plan.into_iter().collect::<std::collections::VecDeque<_>>()));
 
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let record = record.clone();
+            let record_tool = record_tool.clone();
             let plan = plan.clone();
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
@@ -77,6 +81,13 @@ fn spawn_stub(plan: Vec<(u64, String)>) -> Stub {
                         let text = last["content"].as_str().unwrap_or("").to_string();
                         record.lock().unwrap().push(text);
                     }
+                    if let Some(last_tool) = json["messages"]
+                        .as_array()
+                        .and_then(|m| m.iter().rev().find(|m| m["role"] == "tool"))
+                    {
+                        let text = last_tool["content"].as_str().unwrap_or("").to_string();
+                        record_tool.lock().unwrap().push(text);
+                    }
                 }
 
                 let (delay_ms, content) = plan
@@ -85,28 +96,61 @@ fn spawn_stub(plan: Vec<(u64, String)>) -> Stub {
                     .pop_front()
                     .unwrap_or((50, "done".to_string()));
                 std::thread::sleep(Duration::from_millis(delay_ms));
-                // "TOOL:<command>" asks for a tool call, so a test can reach the
-                // confirmation prompt; anything else is a plain reply.
-                let (message, finish) = match content.strip_prefix("TOOL:") {
-                    Some(command) => (
+                // "QUESTION:<text>|<opt>,<opt>" asks for an ask_user_question
+                // call with those options (an empty option list after the bar is
+                // allowed); "TOOL:<command>" asks for a tool call so a test can
+                // reach the confirmation prompt; anything else is a plain reply.
+                let (message, finish) = if let Some(spec) = content.strip_prefix("QUESTION:") {
+                    let (question, labels) = spec.split_once('|').unwrap_or((spec, ""));
+                    let options: Vec<serde_json::Value> = labels
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(|label| serde_json::json!({"label": label, "description": ""}))
+                        .collect();
+                    (
                         serde_json::json!({
                             "role": "assistant",
                             "content": null,
                             "tool_calls": [{
-                                "id": "call_1",
+                                "id": "call_q",
                                 "type": "function",
                                 "function": {
-                                    "name": "run_bash",
-                                    "arguments": serde_json::json!({"command": command}).to_string()
+                                    "name": "ask_user_question",
+                                    "arguments": serde_json::json!({
+                                        "questions": [{
+                                            "header": "Pick",
+                                            "question": question,
+                                            "options": options
+                                        }]
+                                    }).to_string()
                                 }
                             }]
                         }),
                         "tool_calls",
-                    ),
-                    None => (
-                        serde_json::json!({"role": "assistant", "content": content}),
-                        "stop",
-                    ),
+                    )
+                } else {
+                    match content.strip_prefix("TOOL:") {
+                        Some(command) => (
+                            serde_json::json!({
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "run_bash",
+                                        "arguments": serde_json::json!({"command": command}).to_string()
+                                    }
+                                }]
+                            }),
+                            "tool_calls",
+                        ),
+                        None => (
+                            serde_json::json!({"role": "assistant", "content": content}),
+                            "stop",
+                        ),
+                    }
                 };
                 let payload_value = serde_json::json!({
                     "id": "chatcmpl-stub",
@@ -196,6 +240,7 @@ fn spawn_stub(plan: Vec<(u64, String)>) -> Stub {
     Stub {
         base_url: format!("http://127.0.0.1:{port}"),
         seen,
+        tool_seen,
     }
 }
 
@@ -436,6 +481,46 @@ fn confirmation_does_not_eat_typeahead_or_execute_on_enter() {
         assert!(
             Instant::now() < deadline,
             "the queued message never went out after the turn: {seen:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Non-numeric input at ask_user_question is a free-text "Other" answer.
+#[test]
+fn question_accepts_free_text_other() {
+    let stub = spawn_stub(vec![
+        (300, "QUESTION:Which one?|alpha,beta".to_string()),
+        (50, "done".to_string()),
+    ]);
+    let session = Session::start(&stub.base_url, "all");
+    assert!(
+        session.wait_for_output("You", Duration::from_secs(10)),
+        "prompt never appeared: {}",
+        session.output()
+    );
+    session.type_text("ask me\r");
+    assert!(
+        session.wait_for_output("Which one?", Duration::from_secs(10)),
+        "question never appeared: {}",
+        session.output()
+    );
+    assert!(
+        session.wait_for_output("type your own answer", Duration::from_secs(5)),
+        "no Other hint: {}",
+        session.output()
+    );
+    std::thread::sleep(Duration::from_millis(500));
+    session.type_text("custom answer\r");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let tool = stub.tool_seen.lock().unwrap().clone();
+        if tool.iter().any(|m| m.contains("**Pick**: custom answer")) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "free-text answer was not sent to the model: {tool:?}"
         );
         std::thread::sleep(Duration::from_millis(100));
     }

@@ -23,10 +23,12 @@
 #include <QGroupBox>
 #include <QLabel>
 #include <QRadioButton>
+#include <QButtonGroup>
 #include <QStyle>
 #include <QVBoxLayout>
 #include <QFontMetrics>
 #include "wrappingradio.h"
+#include "questionotherchoice.h"
 
 namespace {
 
@@ -183,6 +185,46 @@ private slots:
         QVERIFY2(rb->textLabel()->x() >= indicator + gap,
                  qPrintable(QString("label starts at %1, indicator+gap is %2")
                             .arg(rb->textLabel()->x()).arg(indicator + gap)));
+        delete dlg;
+    }
+
+    /// The free-text "Other" choice matches the web UI: typing selects its
+    /// radio, and submit reads the trimmed field text instead of the label.
+    void otherChoiceIsAFreeTextOption() {
+        QuestionOtherChoice other;
+        QVERIFY2(!other.radio()->isChecked(), "Other starts unchecked by default");
+        QCOMPARE(other.radio()->text(), QString("Other"));
+        QVERIFY(!other.input()->placeholderText().isEmpty());
+
+        other.input()->setText("  custom answer  ");
+        QVERIFY2(other.radio()->isChecked(), "typing in the field selects Other");
+        QCOMPARE(other.answerText(), QString("custom answer"));
+
+        // Without model options the question defaults to Other, exactly as the
+        // web modal checks its Other radio when options is empty.
+        QuestionOtherChoice noOptions(true);
+        QVERIFY2(noOptions.radio()->isChecked(), "Other is checked when there are no options");
+
+        // Inside a QButtonGroup it is mutually exclusive with the model options.
+        auto* dlg = new QDialog;
+        auto* group = new QGroupBox("Pick");
+        auto* gl = new QVBoxLayout(group);
+        auto* first = new WrappingRadio("First");
+        auto* choice = new QuestionOtherChoice;
+        auto* bg = new QButtonGroup(dlg);
+        bg->addButton(first, 0);
+        bg->addButton(choice->radio(), 1);
+        first->setChecked(true);
+        gl->addWidget(first);
+        gl->addWidget(choice);
+        auto* outer = new QVBoxLayout(dlg);
+        outer->addWidget(group);
+        dlg->show();
+        QVERIFY(QTest::qWaitForWindowExposed(dlg));
+        QVERIFY(bg->checkedButton() == first);
+        choice->input()->setText("typed");
+        QVERIFY2(bg->checkedButton() == choice->radio(),
+                 "typing selects Other inside the question's button group");
         delete dlg;
     }
 };

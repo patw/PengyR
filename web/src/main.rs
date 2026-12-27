@@ -2741,7 +2741,8 @@ fn render_markdown(text: &str) -> String {
                 html.push_str("</p>\n");
                 in_paragraph = false;
             }
-            close_lists(&mut in_ul, &mut in_ol, &mut html);
+            // A blank line makes a list "loose"; it does not end the list.
+            // Leave in_ul/in_ol open — the next non-list block or EOF closes it.
             if in_blockquote {
                 html.push_str("</blockquote>\n");
                 in_blockquote = false;
@@ -5602,6 +5603,31 @@ mod tests {
         assert!(html.contains("<code>f(*args*, **kw**)</code>") && html.contains("<em>done</em>"), "{html}");
         // Raw HTML from the model is shown, never parsed.
         assert!(render_markdown("<img src=x onerror=alert(1)>").contains("&lt;img"));
+    }
+
+    #[test]
+    fn loose_lists_keep_one_ol_across_blank_lines() {
+        // A blank line between items makes the list "loose" (CommonMark);
+        // it must not split into one <ol> per item, each restarting at 1.
+        let html = render_markdown("1. Red\n\n2. Green\n\n3. Blue");
+        assert_eq!(html.matches("<ol>").count(), 1, "{html}");
+        assert_eq!(html.matches("<li>").count(), 3, "{html}");
+        assert!(html.contains("<li>Red</li>") && html.contains("<li>Green</li>") && html.contains("<li>Blue</li>"), "{html}");
+        // Negative control: a following paragraph still ends the list.
+        let html = render_markdown("1. Red\n\n2. Green\n\nafter");
+        assert_eq!(html.matches("<ol>").count(), 1, "{html}");
+        assert!(html.contains("</ol>\n<p>after\n</p>"), "{html}");
+    }
+
+    #[test]
+    fn loose_unordered_lists_keep_one_ul_across_blank_lines() {
+        let html = render_markdown("- Red\n\n- Green");
+        assert_eq!(html.matches("<ul>").count(), 1, "{html}");
+        assert_eq!(html.matches("<li>").count(), 2, "{html}");
+        // Negative control: a following paragraph still ends the list.
+        let html = render_markdown("- Red\n\n- Green\n\nafter");
+        assert_eq!(html.matches("<ul>").count(), 1, "{html}");
+        assert!(html.contains("</ul>\n<p>after\n</p>"), "{html}");
     }
 
     #[test]
